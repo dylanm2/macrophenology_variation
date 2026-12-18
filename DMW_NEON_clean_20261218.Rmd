@@ -1,0 +1,4337 @@
+---
+title: "DMW_NEON_code"
+author: "Dylan MacArthur-Waltz, Sydne Record, et al."
+date: "`r Sys.Date()`"
+output: html_document
+---
+# ---------------- SETUP ----------------
+### Load packages
+```{r, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+# Install pacman if not already installed
+if (!requireNamespace("pacman", quietly = TRUE)) {
+  install.packages("pacman")
+}
+
+# Load pacman
+library(pacman)
+
+# Use p_load to check, install, and load all packages
+p_load(tidyverse, patchwork, viridis, purrr, sf, terra, lme4, ggeffects, neonUtilities, neonOS, grid, glmmTMB, emmeans, multcompView, ape, V.PhyloMaker2, iNEXT, randomForest, ggrepel, cowplot)
+```
+
+### Clear workspace
+```{r}
+options(scipen = 10)
+rm(list=ls())
+graphics.off()
+```
+
+### Download and save data from NEON Utilities web interface - check eval=FALSE
+```{r, eval=FALSE}
+# Import NEON API for data downloads - tutorial on making a NEON API key here: https://www.neonscience.org/resources/learning-hub/tutorials/api-token-setup
+
+NEON_API <- Sys.getenv("NEON_API")
+
+# check what years of phenology data are available
+prod_info <- getProductInfo(dpID = "DP1.10055.001")
+
+# Create a logical vector checking if any available month starts with 2021 through 2026
+has_post_2021_data <- sapply(prod_info$siteCodes$availableMonths, function(months) {
+  # Returns TRUE if any available month string falls into 2021-2026 window
+  any(substring(months, 1, 4) >= "2021" & substring(months, 1, 4) <= "2026")
+})
+
+# Filter master site code vector down to just potential Phase 2 Phenology data
+active_sites <- prod_info$siteCodes$siteCode[has_post_2021_data]
+
+message("Number of active sites found: ", length(active_sites))
+print(active_sites)
+
+phe_bundle <- loadByProduct( # run most recently on 6/16, including 2025 provisional data and all earlier data including Phase 1
+   dpID = "DP1.10055.001",
+   site = active_sites,
+   package = "basic",
+   include.provisional = TRUE, # Safely append the provisional data blocks
+   check.size = FALSE,
+   token = NEON_API)
+
+# Save the entire bundled list as a single compressed R object
+saveRDS(phe_bundle, file = "~/Desktop/NEON_phenology/data/complete_phe_bundle.rds")
+
+# Save phenology status/intensity table
+ds_si <- phe_bundle$phe_statusintensity
+saveRDS(ds_si, file = "~/Desktop/NEON_phenology/data/ds_si.rds")
+
+# save abridged version by date to save time when re-loading to R
+ds_si_2021_2025 <- ds_si %>%
+  filter(date >= as.Date("2021-01-01") & date <= as.Date("2025-12-31"))
+saveRDS(ds_si_2021_2025, file = "~/Desktop/NEON_phenology/data/ds_si_2021_2025.rds")
+
+# Save phenology individual information table
+ds_ind <- phe_bundle$phe_perindividual
+saveRDS(ds_ind, file = "~/Desktop/NEON_phenology/data/ds_ind.rds")
+
+# Saving disturbance history information
+ds_events <- loadByProduct(dpID="DP1.10111.001", 
+                        site= active_sites,
+                        check.size=FALSE,
+                        include.provisional=TRUE,
+                        token = NEON_API)
+
+saveRDS(ds_events, file = "~/Desktop/NEON_phenology/data/ds_events.rds")
+
+ds_tax <- getTaxonList("PLANT") # Download NEON taxonomic information for plants
+
+saveRDS(ds_tax, file = "~/Desktop/NEON_phenology/data/ds_tax.rds")
+
+ds_div <- loadByProduct(dpID="DP1.10058.001", 
+                        site= active_sites,
+                        check.size=FALSE,
+                        include.provisional=TRUE,
+                        token = NEON_API)
+
+saveRDS(ds_div, file = "~/Desktop/NEON_phenology/data/ds_div.rds")
+
+ds_woody <- loadByProduct(dpID="DP1.10098.001", 
+                        site= active_sites,
+                        check.size=FALSE,
+                        include.provisional=TRUE,
+                        token = NEON_API)
+
+# Save immediately to avoid re-downloading
+saveRDS(ds_woody, file = "~/Desktop/NEON_phenology/data/ds_woody.rds")
+```
+
+### Load pre-downloaded NEON data from local machine
+```{r}
+ds_ind <- readRDS("~/Desktop/NEON_phenology/data/ds_ind.rds")
+
+ds_si_2021_2025  <- readRDS("~/Desktop/NEON_phenology/data/ds_si_2021_2025.rds")
+
+ds_events <- readRDS("~/Desktop/NEON_phenology/data/ds_events.rds")
+
+ds_tax <- readRDS("~/Desktop/NEON_phenology/data/ds_tax.rds")
+
+ds_div <- readRDS("~/Desktop/NEON_phenology/data/ds_div.rds")
+
+ds_woody <- readRDS("~/Desktop/NEON_phenology/data/ds_woody.rds")
+
+ds_reg <- readRDS("~/Desktop/NEON_phenology/data/ds_reg.rds")
+```
+
+### Load other data downloads - requires downloading land cover rasters
+```{r}
+# Download site metadata table from neonscience.org website
+site_metadata <- read.csv("https://www.neonscience.org/sites/default/files/NEON_Field_Site_Metadata_20231026.csv")
+
+# load rasters for NLCD for CONUS, AK, HI, PR
+
+# CONUS - Citation USGS, Dewitz J. 2026. National Land Cover Database (NLCD) 2021 Products (ver. 2.0, June 2026). https://www.sciencebase.gov/catalog/item/647626cbd34e4e58932d9d4e accessed 2026-11-10
+nlcd_L48_crop <- terra::rast("~/Desktop/NEON_phenology/NLCD_files/nlcd_2021_L48_neon_sites_crop1.tif")
+
+# AK - Dewitz J. 2020. National Land Cover Database (NLCD) 2016 Products (ver. 3.0, November 2023). https://www.sciencebase.gov/catalog/item/5d4c6a1de4b01d82ce8dfd2f accessed 2026-11-10
+nlcd_AK  <- terra::rast("~/Desktop/NEON_phenology/NLCD_files/NLCD_2016_Land_Cover_AK_20200724/NLCD_2016_Land_Cover_AK_20200724.img")
+
+# HI - National Oceanic and Atmospheric Administration, Office for Coastal Management. 2015. 2010 High-Resolution Coastal Change Analysis Program (C-CAP) Land Cover: Hawaii.https://www.coast.noaa.gov/htdata/raster1/landcover/bulkdownload/hires/ Accessed 11/10/2026
+ccap_hi  <- terra::rast("~/Desktop/NEON_phenology/NLCD_files/hi_hawaii_2010_ccap_hr_land_cover20150120.img")
+
+# PR - National Oceanic and Atmospheric Administration, Office for Coastal Management. 2017. 2010 High-Resolution Coastal Change Analysis Program (C-CAP) Land Cover: Puerto Rico. https://www.coast.noaa.gov/htdata/raster1/landcover/bulkdownload/hires/ accessed 11/10/2026
+ccap_pr  <- terra::rast("~/Desktop/NEON_phenology/NLCD_files/pr_2010_ccap_hr_land_cover20170214.img")
+```
+
+### Create a table of Phase 2 start dates for NEON sites
+```{r}
+# Information about Phase 2 start years can be found in online NEON site descriptions
+NEON_site_info <- tibble::tribble(
+  ~siteID, ~Phase2_Start,
+  "BART",  2021L,
+  "HARV",  2021L,
+  "BLAN",  2021L,
+  "SCBI",  2021L,
+  "SERC",  2021L,
+  "DSNY",  2021L,
+  "JERC",  2021L,
+  "OSBS",  2021L,
+  "GUAN",  2021L,
+  "LAJA",  2021L,
+  "TREE",  2023L,
+  "UNDE",  2022L,
+  "KONZ",  2021L,
+  "UKFS",  2021L,
+  "GRSM",  2021L,
+  "MLBS",  2022L,
+  "ORNL",  2021L,
+  "DELA",  2021L,
+  "LENO",  2021L,
+  "TALL",  2021L,
+  "NOGP",  2022L,
+  "WOOD",  2022L,
+  "CPER",  2021L,
+  "RMNP",  2022L,
+  "CLBJ",  2022L,
+  "OAES",  2022L,
+  "YELL",  2023L,
+  "MOAB",  2022L,
+  "NIWO",  2021L,
+  "JORN",  2022L,
+  "SRER",  2021L,
+  "ONAQ",  2022L,
+  "ABBY",  2021L,
+  "WREF",  2023L,
+  "SJER",  2022L,
+  "SOAP",  2023L,
+  "TEAK",  2024L,
+  "BARR",  2022L,
+  "TOOL",  2022L,
+  "BONA",  2022L,
+  "DEJU",  2021L,
+  "HEAL",  2021L,
+  "PUUM",  2023L
+)
+```
+
+# ----------------- CALCULATE PHENOLOGY METRICS -------------------------
+### Build merged dataset 
+```{r}
+# Prep the lookup table
+taxon_lookup <- ds_ind %>%
+  dplyr::select(individualID, taxonID, scientificName, growthForm) %>%
+  distinct(individualID, .keep_all = TRUE)
+
+ds_si_2021_2025$year <- year(ds_si_2021_2025$date)
+
+# Pre-filter ds_si to Phase 2 site-years only, as early as possible
+ds_si_filtered <- ds_si_2021_2025 %>%
+  left_join(NEON_site_info, by = "siteID") %>%
+  filter(year >= Phase2_Start)
+
+# Build pheno_all from the filtered data
+pheno_all_raw <- ds_si_filtered %>%
+  mutate(year = year(date)) %>%
+  filter(phenophaseName %in% c("Open flowers", "Open pollen cones")) %>%
+  left_join(taxon_lookup, by = "individualID")
+
+# retain only species that were monitored every year, and had at least five individuals monitored every year
+valid_species_roster <- pheno_all_raw %>%
+  filter(!is.na(individualID), !is.na(taxonID)) %>%
+  # Count the total unique years the SITE was active
+  group_by(siteID) %>%
+  mutate(total_site_years = n_distinct(year)) %>%
+  # Count how many unique individuals were monitored per site-year-species
+  group_by(siteID, year, taxonID, total_site_years) %>%
+  summarise(n_ind_this_year = n_distinct(individualID), .groups = "drop") %>%
+  # Condition B: The year must have at least 5 individuals
+  filter(n_ind_this_year >= 5) %>%
+  # Condition A: The species must have met this 5-ind threshold in ALL site years
+  group_by(siteID, taxonID, total_site_years) %>%
+  summarise(years_with_enough_data = n(), .groups = "drop") %>%
+  filter(years_with_enough_data == total_site_years)
+
+# Finalize pheno_all by keeping only valid species AND filtering out short time series sites
+pheno_all <- pheno_all_raw %>%
+  # 1. Keep only the species that meet your individual-count thresholds
+  inner_join(valid_species_roster, by = c("siteID", "taxonID")) %>%
+  # 2. Group by site to count total active Phase 2 sampling years at the site
+  group_by(siteID) %>%
+  # 3. Filter out sites with 2 or fewer years of data (requires >= 3 years)
+  filter(n_distinct(year) > 2) %>% 
+  ungroup()
+```
+
+### Summary statistics on dataset
+```{r}
+# Species count per site
+species_per_site <- pheno_all %>%
+  filter(!is.na(taxonID)) %>%
+  group_by(siteID) %>%
+  summarise(
+    n_species = n_distinct(taxonID),
+    .groups = "drop"
+  )
+
+species_per_site %>%
+  summarise(
+    mean_species = mean(n_species),
+    min_species  = min(n_species),
+    max_species  = max(n_species),
+    sd_species   = sd(n_species)
+  )
+
+# Number of unique individuals per site-year-species
+ind_per_site_year_sp <- pheno_all %>%
+  filter(!is.na(taxonID), !is.na(individualID)) %>%
+  group_by(siteID, year, taxonID) %>%
+  summarise(
+    n_individuals = n_distinct(individualID),
+    .groups = "drop"
+  )
+
+ind_per_site_year_sp %>%
+  summarise(
+    mean_individuals = mean(n_individuals),
+    median_ind       = median(n_individuals),
+    min_individuals  = min(n_individuals),
+    max_individuals  = max(n_individuals),
+    sd_individuals   = sd(n_individuals)
+  )
+
+# Total network-wide count of site-years
+total_site_years <- pheno_all %>%
+  distinct(siteID, year) %>%
+  nrow()
+
+cat("Total site-years in pheno_all:", total_site_years, "\n")
+
+# Calculate consecutive survey intervals per site, limited to <= 14 days
+active_survey_intervals <- pheno_all %>%
+  filter(!is.na(date)) %>%
+  distinct(siteID, date = as.Date(date)) %>%
+  arrange(siteID, date) %>%
+  group_by(siteID) %>%
+  mutate(
+    interval_days = as.numeric(date - lag(date))
+  ) %>%
+  filter(!is.na(interval_days)) %>%
+  # Limit strictly to standard active intervals (<= 14 days)
+  filter(interval_days <= 14) %>%
+  ungroup()
+
+active_survey_intervals %>%
+  summarise(
+    mean_days   = mean(interval_days),
+    sd_days     = sd(interval_days),
+    min_days    = min(interval_days),
+    max_days    = max(interval_days),
+    median_days = median(interval_days),
+    q25_days    = quantile(interval_days, 0.25),
+    q75_days    = quantile(interval_days, 0.75),
+    n_intervals = n()
+  )
+
+# Extract and display the unique species roster
+species_list <- pheno_all %>%
+  filter(!is.na(taxonID), taxonID != "") %>%
+  distinct(taxonID, scientificName, growthForm) %>%
+  arrange(scientificName)
+
+print(species_list, n = Inf)
+```
+
+### Calculate proportion of "uncertain" and "missing" statuses per site year
+```{r}
+# Create an uncertainty matrix by site-year so we can use uncertainty as a predictor in later models
+site_year_status_matrix <- pheno_all %>%
+  # Ensure year column is available
+  mutate(year = year(as.Date(date))) %>%
+  # 1. Count observations per site, year, and status
+  count(siteID, year, phenophaseStatus) %>%
+  # 2. Pivot status categories into dedicated matrix columns
+  pivot_wider(
+    names_from = phenophaseStatus,
+    values_from = n,
+    values_fill = 0
+  ) %>%
+  # 3. Add total observation count and order columns cleanly
+  mutate(total_obs = yes + no + uncertain + missed) %>%
+  dplyr::select(siteID, year, total_obs, yes, no, uncertain, missed) %>%
+  arrange(siteID, year) %>%
+  mutate(
+    pct_yes       = round((yes / total_obs) * 100, 2),
+    pct_no        = round((no / total_obs) * 100, 2),
+    pct_uncertain = round((uncertain / total_obs) * 100, 2),
+    pct_missed    = round((missed / total_obs) * 100, 2),
+    pct_missed_uncertain = round(((missed + uncertain)/ total_obs) * 100, 2)
+  )
+
+# View summary matrix
+print(site_year_status_matrix)
+
+site_year_status_matrix %>%
+  summarise(
+    mean_pct_uncertain        = mean(pct_uncertain, na.rm = TRUE),
+    sd_pct_uncertain          = sd(pct_uncertain, na.rm = TRUE),
+    mean_pct_missed           = mean(pct_missed, na.rm = TRUE),
+    sd_pct_missed             = sd(pct_missed, na.rm = TRUE),
+    mean_pct_missed_uncertain = mean(pct_missed_uncertain, na.rm = TRUE),
+    sd_pct_missed_uncertain   = sd(pct_missed_uncertain, na.rm = TRUE),
+    min_pct_missed_uncertain  = min(pct_missed_uncertain, na.rm = TRUE),
+    max_pct_missed_uncertain  = max(pct_missed_uncertain, na.rm = TRUE),
+    total_site_years          = n()
+  )
+```
+
+### Calculate proportion of turnover in individuals average across years of sampling at each site
+```{r}
+# Extract unique individual IDs per site-year
+site_year_individuals <- pheno_all %>%
+  filter(!is.na(individualID)) %>%
+  group_by(siteID, year) %>%
+  summarise(inds = list(unique(individualID)), .groups = "drop") %>%
+  arrange(siteID, year)
+
+# Calculate consecutive pair-wise turnover rates (Jaccard dissimilarity)
+site_annual_turnover <- site_year_individuals %>%
+  group_by(siteID) %>%
+  filter(n() > 1) %>% # Keep sites monitored for at least 2 years
+  mutate(
+    prev_year = lag(year),
+    prev_inds = lag(inds)
+  ) %>%
+  filter(!is.na(prev_year)) %>% # Removes the baseline (first) year
+  rowwise() %>%
+  mutate(
+    n_shared      = length(intersect(inds, prev_inds)),
+    n_union       = length(union(inds, prev_inds)),
+    n_gained      = length(setdiff(inds, prev_inds)),
+    n_lost        = length(setdiff(prev_inds, inds)),
+    # Turnover rate: 1 - Jaccard Index (proportion of non-shared individuals)
+    prop_turnover = 1 - (n_shared / n_union),
+    pct_turnover  = prop_turnover * 100
+  ) %>%
+  ungroup() %>%
+  dplyr::select(
+    siteID, 
+    transition = year, # Year t+1
+    from_year = prev_year, 
+    n_shared, n_union, n_gained, n_lost, 
+    prop_turnover,
+    pct_turnover
+  )
+
+# Mean turnover per site - averaged across all transitions
+site_annual_turnover %>%
+  group_by(siteID) %>%
+  summarise(
+    n_years         = n_distinct(transition) + 1,
+    n_transitions   = n(), # Always (n_years - 1)
+    mean_turnover   = mean(prop_turnover, na.rm = TRUE),
+    sd_turnover     = sd(prop_turnover, na.rm = TRUE),
+    min_turnover    = min(prop_turnover, na.rm = TRUE),
+    max_turnover    = max(prop_turnover, na.rm = TRUE),
+    .groups         = "drop"
+  ) %>%
+  arrange(desc(mean_turnover))
+
+
+# Across site turnover summary
+site_annual_turnover %>%
+  summarise(
+    mean_pct_turnover   = mean(pct_turnover, na.rm = TRUE),
+    sd_pct_turnover     = sd(pct_turnover, na.rm = TRUE),
+    min_pct_turnover    = min(pct_turnover, na.rm = TRUE),
+    max_pct_turnover    = max(pct_turnover, na.rm = TRUE),
+    median_pct_turnover = median(pct_turnover, na.rm = TRUE),
+    total_transitions   = n(),
+    total_sites         = n_distinct(siteID)
+  )
+```
+
+### Calculate Null, Phenological Plasticity, Reproductive Effort, and Full models
+```{r}
+# Input: pheno_all (filtered raw survey logs)
+# Output: Clean species-site-year table with interpolated AUC and Mean DOY
+
+# Helper function to compute circular mean DOY & vector strength from vectors of DOYs and Weights
+calc_circular_metrics <- function(doys, weights = NULL) {
+  if (length(doys) == 0 || all(is.na(doys))) {
+    return(tibble(mean_doy = NA_real_, vector_strength = NA_real_))
+  }
+  if (is.null(weights)) weights <- rep(1, length(doys))
+  
+  # Filter out zero-weight cases or NAs
+  valid <- !is.na(doys) & !is.na(weights) & weights > 0
+  if (!any(valid)) {
+    return(tibble(mean_doy = NA_real_, vector_strength = NA_real_))
+  }
+  
+  d <- doys[valid]
+  w <- weights[valid]
+  
+  rad <- (d * 2 * pi) / 365
+  sum_w <- sum(w)
+  
+  x_bar <- sum(cos(rad) * w) / sum_w
+  y_bar <- sum(sin(rad) * w) / sum_w
+  
+  r <- sqrt(x_bar^2 + y_bar^2)
+  mean_rad <- atan2(y_bar, x_bar)
+  mean_doy <- ((mean_rad * 365) / (2 * pi)) %% 365
+  
+  tibble(mean_doy = mean_doy, vector_strength = r)
+}
+
+
+# CONSTRUCT MASTER SITE-VISIT CALENDAR FOR IMPLICIT ZERO-FILLING
+# Extract all unique dates where ANY survey took place at a site
+master_site_dates <- pheno_all %>%
+  filter(!is.na(date)) %>%
+  distinct(siteID, date = as.Date(date))
+
+# Calculate raw observed proportion of flowering per species on actual survey dates
+raw_obs <- pheno_all %>%
+  filter(!is.na(date)) %>%
+  mutate(date = as.Date(date)) %>%
+  group_by(siteID, taxonID, date) %>%
+  summarise(
+    prop_flowering = mean(phenophaseStatus == "yes", na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ASSUME 0% FLOWERING ON ACTIVE SITE VISITS FOR MISSING SPECIES
+# Cross-join master site dates with species roster per site. If site was visited
+# but species was not recorded, set prop_flowering = 0.
+ds_site_filled <- master_site_dates %>%
+  inner_join(
+    raw_obs %>% distinct(siteID, taxonID), 
+    by = "siteID", 
+    relationship = "many-to-many"
+  ) %>%
+  left_join(raw_obs, by = c("siteID", "taxonID", "date")) %>%
+  mutate(prop_flowering = coalesce(prop_flowering, 0)) %>%
+  arrange(siteID, taxonID, date)
+
+
+# APPLY 14-DAY ZERO-ANCHORING RULES & CONTINUOUS INTERPOLATION
+df_daily_interpolated <- ds_site_filled %>%
+  group_by(siteID, taxonID) %>%
+  filter(any(prop_flowering > 0, na.rm = TRUE)) %>% 
+  
+  group_modify(~ {
+    obs <- .x %>% arrange(date)
+    
+    if (nrow(obs) < 2) {
+      return(tibble(date = as.Date(character()), prop_interp = numeric()))
+    }
+    
+    # Identify gaps and adjacent status flags between consecutive visits
+    obs <- obs %>%
+      mutate(
+        next_date = lead(date),
+        next_prop = lead(prop_flowering),
+        prev_date = lag(date),
+        prev_prop = lag(prop_flowering),
+        gap_days  = as.numeric(next_date - date)
+      )
+    
+    # --- BUILD SYNTHETIC ANCHOR POINTS ---
+    anchors <- list()
+    
+    for (i in seq_len(nrow(obs) - 1)) {
+      t1 <- obs$date[i]
+      p1 <- obs$prop_flowering[i]
+      t2 <- obs$next_date[i]
+      p2 <- obs$next_prop[i]
+      gap <- obs$gap_days[i]
+      
+      # Positive flowering (>0) -> Zero flowering (0)
+      # Lock to zero 14 days AFTER the positive flowering observation
+      if (p1 > 0 && p2 == 0 && gap > 14) {
+        anchor_date <- t1 + 14
+        if (anchor_date < t2) {
+          anchors[[length(anchors) + 1]] <- tibble(
+            date = anchor_date, 
+            prop_flowering = 0
+          )
+        }
+      }
+      
+      # Zero flowering (0) -> Positive flowering (>0)
+      # Lock to zero 14 days BEFORE the first positive flowering observation
+      if (p1 == 0 && p2 > 0 && gap > 14) {
+        anchor_date <- t2 - 14
+        if (anchor_date > t1) {
+          anchors[[length(anchors) + 1]] <- tibble(
+            date = anchor_date, 
+            prop_flowering = 0
+          )
+        }
+      }
+      
+      # Positive flowering (>0) -> Hiatus (Site unvisited <= 30 days)
+      # Allow standard linear interpolation across gap (no synthetic anchors injected)
+    }
+    
+    # Combine original observations with synthetic anchor points
+    obs_augmented <- bind_rows(obs %>% select(date, prop_flowering), bind_rows(anchors)) %>%
+      distinct(date, .keep_all = TRUE) %>%
+      arrange(date)
+    
+    # INTERPOLATE ON CONTINUOUS DAILY TIMELINE (ALL YEARS ATTACHED)
+    min_d <- min(obs_augmented$date)
+    max_d <- max(obs_augmented$date)
+    full_timeline <- seq.Date(min_d, max_d, by = "1 day")
+    
+    interp_y <- approx(
+      x = as.numeric(obs_augmented$date),
+      y = obs_augmented$prop_flowering,
+      xout = as.numeric(full_timeline),
+      rule = 1  # NA outside observed window; no unanchored flat-line extrapolation
+    )$y
+    
+    tibble(
+      date = full_timeline,
+      prop_interp = coalesce(interp_y, 0)
+    )
+  }) %>%
+  ungroup()
+
+
+# METRIC CALCULATION: AGGREGATE CONTINUOUS CURVES BACK INTO CALENDAR YEARS
+df_species_year <- df_daily_interpolated %>%
+  mutate(
+    year = year(date),
+    doy  = yday(date)
+  ) %>%
+  group_by(siteID, year, taxonID) %>%
+  filter(any(prop_interp > 0)) %>%
+  summarise(
+    auc      = sum(prop_interp, na.rm = TRUE),
+    mean_doy = calc_circular_metrics(doys = doy, weights = prop_interp)$mean_doy,
+    .groups  = "drop"
+  )
+
+# 2. Calculate long-term site-level averages for each species
+species_baselines <- df_species_year %>%
+  group_by(siteID, taxonID) %>%
+  summarise(
+    mean_doy_baseline = calc_circular_metrics(mean_doy, weights = NULL)$mean_doy,
+    auc_baseline      = mean(auc, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# 3. Join baselines back to annual species data
+df_species_year <- df_species_year %>%
+  left_join(species_baselines, by = c("siteID", "taxonID")) %>%
+  group_by(siteID, taxonID) %>%
+  mutate(
+    mean_doy_filled = if_else(is.na(mean_doy), mean_doy_baseline, mean_doy)
+  ) %>%
+  ungroup()
+
+
+# COMPUTE DIRECT OBSERVED COMMUNITY CURVES (ASSIGNED TO full_model_*)
+# Sum interpolated flowering proportions across all species per site and date,
+# then calculate the true observed circular mean DOY and vector strength per site-year.
+observed_community_year <- df_daily_interpolated %>%
+  mutate(
+    year = year(date),
+    doy  = yday(date)
+  ) %>%
+  group_by(siteID, year, date, doy) %>%
+  summarise(
+    community_prop = sum(prop_interp, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(siteID, year) %>%
+  filter(any(community_prop > 0)) %>%
+  summarise(
+    full_calc = list(calc_circular_metrics(doys = doy, weights = community_prop)),
+    .groups = "drop"
+  ) %>%
+  unnest_wider(full_calc, names_sep = "_") %>%
+  rename(
+    full_model_mean_doy        = full_calc_mean_doy,
+    full_model_vector_strength = full_calc_vector_strength
+  )
+
+
+# CALCULATE CONSTANT SITE NULL MODEL (OPTION B)
+# Static site-level Null Model (constant across all years for a given site)
+site_null_models <- species_baselines %>%
+  group_by(siteID) %>%
+  summarise(
+    null_calc = list(calc_circular_metrics(mean_doy_baseline, auc_baseline)),
+    .groups = "drop"
+  ) %>%
+  unnest_wider(null_calc, names_sep = "_") %>%
+  rename(
+    null_model_mean_doy        = null_calc_mean_doy,
+    null_model_vector_strength = null_calc_vector_strength
+  )
+
+
+# RUN COUNTERFACTUAL DECOMPOSITIONS & JOIN DIRECT OBSERVED + NULL
+community_models <- df_species_year %>%
+  group_by(siteID, year) %>%
+  summarise(
+    # Counterfactual 1: Phenological Plasticity Model (Observed DOY & Baseline Effort)
+    plasticity_model = list(calc_circular_metrics(mean_doy_filled, auc_baseline)),
+    
+    # Counterfactual 2: Reproductive Effort Model (Baseline DOY & Observed Effort)
+    effort_model     = list(calc_circular_metrics(mean_doy_baseline, auc)),
+    
+    .groups = "drop"
+  ) %>%
+  # Expand annual counterfactual models
+  unnest_wider(plasticity_model, names_sep = "_") %>%
+  unnest_wider(effort_model, names_sep = "_") %>%
+  
+  # Join direct Observed Community Metrics (kept as full_model_*) and constant Null Model
+  left_join(observed_community_year, by = c("siteID", "year")) %>%
+  left_join(site_null_models, by = "siteID") %>%
+  
+  # Reorder columns logically
+  dplyr::select(
+    siteID, year,
+    null_model_mean_doy, null_model_vector_strength,
+    plasticity_model_mean_doy, plasticity_model_vector_strength,
+    effort_model_mean_doy, effort_model_vector_strength,
+    full_model_mean_doy, full_model_vector_strength
+  )
+
+
+calc_circular_sd <- function(doys) {
+  valid <- doys[!is.na(doys)]
+  if (length(valid) < 2) return(NA_real_)
+  
+  # Convert DOY to radians
+  rad <- (valid * 2 * pi) / 365
+  
+  # Compute mean direction components
+  x_bar <- mean(cos(rad))
+  y_bar <- mean(sin(rad))
+  r <- sqrt(x_bar^2 + y_bar^2)
+  
+  # Guard against numerical instability when r ~ 1 or r ~ 0
+  if (r >= 1) return(0)
+  if (r <= 1e-7) return(180) # Maximum theoretical circular dispersion
+  
+  # Convert circular angular deviation back to days
+  circ_sd_days <- (sqrt(-2 * log(r)) * 365) / (2 * pi)
+  return(circ_sd_days)
+}
+
+
+# Calculate inter-annual variance, SD, and Log Variance Ratio (LVR) for each site
+site_model_variability <- community_models %>%
+  group_by(siteID) %>%
+  summarise(
+    # --- Circular Standard Deviations (Days) ---
+    sd_null_doy       = calc_circular_sd(null_model_mean_doy),
+    sd_plasticity_doy = calc_circular_sd(plasticity_model_mean_doy),
+    sd_effort_doy     = calc_circular_sd(effort_model_mean_doy),
+    sd_full_doy       = calc_circular_sd(full_model_mean_doy),
+    
+    # Linear SDs are fine for Vector Strength (bounded 0 to 1, non-circular)
+    sd_null_vs        = sd(null_model_vector_strength, na.rm = TRUE),
+    sd_plasticity_vs  = sd(plasticity_model_vector_strength, na.rm = TRUE),
+    sd_effort_vs      = sd(effort_model_vector_strength, na.rm = TRUE),
+    sd_full_vs        = sd(full_model_vector_strength, na.rm = TRUE),
+    
+    # --- Circular Variances (Days^2) ---
+    var_null_doy       = sd_null_doy^2,
+    var_plasticity_doy = sd_plasticity_doy^2,
+    var_effort_doy     = sd_effort_doy^2,
+    var_full_doy       = sd_full_doy^2,
+    
+    # --- Log Variance Ratios (LVR) ---
+    lvr_doy = log(var_plasticity_doy / var_effort_doy),
+    lvr_vs  = log(var(plasticity_model_vector_strength, na.rm = TRUE) / 
+                  var(effort_model_vector_strength, na.rm = TRUE)),
+    
+    .groups = "drop"
+  )
+
+# Add in season length information from NEON metadata to calculate sd/season length metrics
+site_model_variability <- site_model_variability %>%
+  left_join(
+    site_metadata %>%
+      dplyr::select(siteID = field_site_id, field_avg_number_of_green_days) %>%
+      mutate(field_avg_number_of_green_days = as.numeric(field_avg_number_of_green_days)),
+    by = "siteID",
+    relationship = "one-to-one"
+  )
+
+# add divided response vars
+site_model_variability <- site_model_variability %>%
+  mutate(
+    across(
+      c(sd_plasticity_doy, sd_effort_doy, sd_full_doy),
+      ~ .x / field_avg_number_of_green_days,
+      .names = "{str_replace(.col, '^sd_', 'cv_')}"
+    )
+  )
+
+# Summary of average green days across the 42 included sites
+green_days_summary <- site_model_variability %>%
+  dplyr::select(siteID) %>%
+  left_join(
+    site_metadata %>%
+      dplyr::select(siteID = field_site_id, field_avg_number_of_green_days) %>%
+      mutate(field_avg_number_of_green_days = as.numeric(field_avg_number_of_green_days)),
+    by = "siteID"
+  ) %>%
+  summarise(
+    n_sites        = n(),
+    mean_green     = mean(field_avg_number_of_green_days, na.rm = TRUE),
+    sd_green       = sd(field_avg_number_of_green_days, na.rm = TRUE),
+    median_green   = median(field_avg_number_of_green_days, na.rm = TRUE),
+    min_green      = min(field_avg_number_of_green_days, na.rm = TRUE),
+    min_site       = siteID[which.min(field_avg_number_of_green_days)],
+    max_green      = max(field_avg_number_of_green_days, na.rm = TRUE),
+    max_site       = siteID[which.max(field_avg_number_of_green_days)]
+  )
+
+print(green_days_summary)
+
+# Calculate grand means and min/max sites across all sites directly from site_model_variability
+grand_means <- site_model_variability %>%
+  summarise(
+    # Mean Circular Standard Deviations (Days)
+    mean_sd_full_days       = mean(sd_full_doy, na.rm = TRUE),
+    mean_sd_plasticity_days = mean(sd_plasticity_doy, na.rm = TRUE),
+    mean_sd_effort_days     = mean(sd_effort_doy, na.rm = TRUE),
+    
+    # Min & Max Sites for Combined Circular SD (sd_full_doy)
+    min_sd_full_days = min(sd_full_doy, na.rm = TRUE),
+    min_sd_full_site = siteID[which.min(sd_full_doy)],
+    max_sd_full_days = max(sd_full_doy, na.rm = TRUE),
+    max_sd_full_site = siteID[which.max(sd_full_doy)],
+    
+    # Mean Circular Variances (Days^2)
+    mean_var_full_days2       = mean(var_full_doy, na.rm = TRUE),
+    mean_var_plasticity_days2 = mean(var_plasticity_doy, na.rm = TRUE),
+    mean_var_effort_days2     = mean(var_effort_doy, na.rm = TRUE),
+    
+    # Mean SD/season length (Days/Day)
+    mean_cv_full_day_day       = mean(cv_full_doy, na.rm = TRUE),
+    mean_cv_plasticity_day_day = mean(cv_plasticity_doy, na.rm = TRUE),
+    mean_cv_effort_day_day     = mean(cv_effort_doy, na.rm = TRUE),
+    
+    # Min & Max Sites for Combined Relative Variability (cv_full_doy)
+    min_cv_full_day_day = min(cv_full_doy, na.rm = TRUE),
+    min_cv_full_site    = siteID[which.min(cv_full_doy)],
+    max_cv_full_day_day = max(cv_full_doy, na.rm = TRUE),
+    max_cv_full_site    = siteID[which.max(cv_full_doy)]
+  )
+
+print(grand_means, width = Inf)
+```
+
+# ----------------- METHODS/DATA FIGURES (require expanded data) -----------------------
+### Fig. 1 - Conceptual Figure
+```{r}
+# 1. HELPER FUNCTIONS
+generate_community_curves <- function(params, doy_range = 80:200) {
+  species_data <- purrr::map_dfr(params, function(p) {
+    tibble(
+      doy = doy_range,
+      species = p$name,
+      flowering = p$height * exp(-0.5 * ((doy_range - p$peak) / p$sd)^2)
+    )
+  })
+  
+  community_data <- species_data %>%
+    group_by(doy) %>%
+    summarise(flowering = sum(flowering), .groups = "drop") %>%
+    mutate(species = "Community Total")
+  
+  bind_rows(species_data, community_data)
+}
+
+calc_mean_doy <- function(df) {
+  df %>%
+    filter(species == "Community Total") %>%
+    arrange(doy) %>%
+    mutate(
+      cum_flowering = cumsum(flowering),
+      prop_cum = cum_flowering / sum(flowering)
+    ) %>%
+    filter(abs(prop_cum - 0.5) == min(abs(prop_cum - 0.5))) %>%
+    dplyr::slice(1) %>%
+    pull(doy)
+}
+
+plot_panel_v4 <- function(df, colors, baseline_mean, df_base = NULL, 
+                          is_baseline = FALSE, show_community = TRUE, 
+                          include_legend = TRUE, y_max = 1.85,
+                          col_title = NULL, label_color = "#35B779") {
+
+  mean_doy <- calc_mean_doy(df)
+  
+  fill_alpha <- if (show_community) 0.45 else 0.40
+  line_alpha <- if (show_community) 0.60 else 0.90
+  line_width <- if (show_community) 0.6  else 0.9
+  pos_type   <- if (show_community) "stack" else "identity"
+  
+  p <- ggplot()
+  
+  # A. Grey Dotted Line & Species Means (Left Column Only)
+  if (!show_community) {
+    p <- p + geom_hline(yintercept = 1, linetype = "dotted", color = "gray60", linewidth = 0.8)
+    
+    sp_means <- df %>%
+      filter(species != "Community Total") %>%
+      group_by(species) %>%
+      summarise(mean_doy = sum(doy * flowering) / sum(flowering), .groups = "drop")
+    
+    p <- p + geom_vline(
+      data = sp_means,
+      aes(xintercept = mean_doy, color = species),
+      linetype = "dashed", linewidth = 0.7, alpha = 0.85, show.legend = FALSE
+    )
+  }
+  
+  # B. Baseline Line (Right Column Only)
+  if (show_community) {
+    p <- p + geom_vline(xintercept = baseline_mean, linetype = "12", color = "gray50", linewidth = 0.9)
+  }
+  
+  # C. Red Shift Arrow (Right Column Only, Scenarios 2–4)
+  if (show_community && !is_baseline && baseline_mean != mean_doy) {
+    p <- p + annotate("segment", x = baseline_mean, xend = mean_doy,
+                      y = y_max * 0.90, yend = y_max * 0.90,
+                      color = "firebrick2", linewidth = 0.9,
+                      lineend = "butt", linejoin = "mitre",
+                      arrow = arrow(length = unit(0.24, "cm"), angle = 25, type = "closed"))
+  }
+  
+  # D. Baseline Reference Curve (Right Column Only)
+  if (show_community && !is_baseline && !is.null(df_base)) {
+    p <- p + geom_line(data = df_base %>% filter(species == "Community Total"),
+                       aes(x = doy, y = flowering), color = "gray60",
+                       linetype = "solid", linewidth = 0.9, alpha = 0.8)
+  }
+  
+  # E. Scenario Mean Line (Right Column Only)
+  if (show_community && !is_baseline) {
+    p <- p + geom_vline(xintercept = mean_doy, linetype = "dashed", color = "black", linewidth = 0.8)
+  }
+  
+  # F. Individual Species Curves (Stacked for Right Column)
+  p <- p +
+    geom_area(data = df %>% filter(species != "Community Total"),
+              aes(x = doy, y = flowering, fill = species),
+              alpha = fill_alpha, position = pos_type, show.legend = include_legend) +
+    geom_line(data = df %>% filter(species != "Community Total"),
+              aes(x = doy, y = flowering, color = species),
+              linewidth = line_width, alpha = line_alpha, position = pos_type, show.legend = FALSE)
+  
+  # G. Community Sum Curve
+  if (show_community) {
+    p <- p + geom_line(data = df %>% filter(species == "Community Total"),
+                       aes(x = doy, y = flowering, color = species),
+                       linewidth = 1.3, key_glyph = "path", show.legend = include_legend)
+  }
+  
+  # H. Formatting & Default Y-Axis Title
+  species_levels <- c("Species A", "Species B", "Species C", "Species D")
+  
+  # Default Y-axis title on left column panels only
+  y_title_text <- if (!show_community) "Proportion Flowering" else NULL
+  
+  p <- p + scale_fill_manual(name = NULL, values = colors[species_levels], breaks = species_levels) +
+    scale_color_manual(name = NULL, values = colors, breaks = "Community Total") +
+    scale_x_continuous(limits = c(80, 200), breaks = seq(80, 200, by = 20), expand = c(0, 0)) + 
+    scale_y_continuous(limits = c(0, y_max), breaks = c(0.25, 0.50, 0.75, 1.00, 1.25, 1.50), expand = c(0, 0)) +
+    labs(x = NULL, y = y_title_text, title = col_title) +
+    theme_classic(base_size = 11) +
+    theme(
+      plot.title = if (!is.null(col_title)) element_text(hjust = 0.5, face = "bold.italic", color = label_color, size = 12) else element_blank(),
+      axis.line = element_line(color = "gray30"),
+      axis.title.y = element_text(size = 10, face = "plain"), # Standard default y-axis title position
+      panel.grid = element_blank(),
+      legend.position = "none",
+      plot.margin = ggplot2::margin(2, 4, 2, 4)
+    )
+  
+  return(p)
+}
+
+# 2. DEFINE PARAMETERS & SCENARIOS
+base_params <- list(
+  list(name = "Species A", peak = 130, sd = 8, height = 0.40),
+  list(name = "Species B", peak = 145, sd = 9, height = 0.48),
+  list(name = "Species C", peak = 160, sd = 8, height = 0.36),
+  list(name = "Species D", peak = 175, sd = 7, height = 0.44)
+)
+
+df_base <- generate_community_curves(base_params)
+base_mean_doy <- calc_mean_doy(df_base)
+
+shift_params <- base_params
+shift_params[[1]]$peak <- shift_params[[1]]$peak - 16
+shift_params[[2]]$peak <- shift_params[[2]]$peak - 12
+shift_params[[3]]$peak <- shift_params[[3]]$peak - 10
+shift_params[[4]]$peak <- shift_params[[4]]$peak - 14
+df_shift <- generate_community_curves(shift_params)
+
+effort_params <- base_params
+effort_params[[1]]$height <- 0.40
+effort_params[[1]]$sd     <- 16
+effort_params[[2]]$height <- 1.00
+df_effort <- generate_community_curves(effort_params)
+
+comb_params <- shift_params
+comb_params[[1]]$height <- 0.40
+comb_params[[1]]$sd     <- 16
+comb_params[[2]]$height <- 1.00
+df_comb <- generate_community_curves(comb_params)
+
+# 3. COLOR PALETTE
+species_colors <- viridis::viridis(4, option = "D", begin = 0.1, end = 0.9)
+plot_colors <- c(
+  "Species A"       = species_colors[1],
+  "Species B"       = species_colors[2],
+  "Species C"       = species_colors[3],
+  "Species D"       = species_colors[4],
+  "Community Total" = "#1A1A1A"
+)
+
+label_color <- species_colors[3]
+max_y <- 1.85 
+
+# 4. GENERATE INDIVIDUAL PANELS
+# Row 1
+a1 <- plot_panel_v4(df_base, plot_colors, base_mean_doy, df_base, is_baseline = TRUE,  show_community = FALSE, include_legend = FALSE, y_max = max_y, col_title = "Species Flowering Curves", label_color = label_color)
+b1 <- plot_panel_v4(df_base, plot_colors, base_mean_doy, df_base, is_baseline = TRUE,  show_community = TRUE,  include_legend = TRUE,  y_max = max_y, col_title = "Community Flowering Curve", label_color = label_color)
+
+# Row 2
+a2 <- plot_panel_v4(df_shift, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = FALSE, include_legend = FALSE, y_max = max_y, label_color = label_color)
+b2 <- plot_panel_v4(df_shift, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = TRUE,  include_legend = FALSE, y_max = max_y, label_color = label_color)
+
+# Row 3
+a3 <- plot_panel_v4(df_effort, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = FALSE, include_legend = FALSE, y_max = max_y, label_color = label_color)
+b3 <- plot_panel_v4(df_effort, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = TRUE,  include_legend = FALSE, y_max = max_y, label_color = label_color)
+
+# Row 4
+a4 <- plot_panel_v4(df_comb, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = FALSE, include_legend = FALSE, y_max = max_y, label_color = label_color) + labs(x = "Day of Year")
+b4 <- plot_panel_v4(df_comb, plot_colors, base_mean_doy, df_base, is_baseline = FALSE, show_community = TRUE,  include_legend = FALSE, y_max = max_y, label_color = label_color) + labs(x = "Day of Year")
+
+# Combine 4x2 Plot Grid
+plots_grid <- (a1 + b1) / 
+              (a2 + b2) / 
+              (a3 + b3) / 
+              (a4 + b4)
+
+# 5. CONSTRUCT FAR-LEFT GREEN ROW TITLE STRIP (ZERO MARGINS + NO CLIPPING)
+mk_row_grob <- function(text) {
+  wrap_elements(
+    full = textGrob(
+      text,
+      rot = 90,
+      gp  = gpar(col = label_color, fontsize = 9.5, fontface = "bold.italic", lineheight = 0.9)
+    ),
+    clip = FALSE
+  ) +
+    theme(plot.margin = ggplot2::margin(0, 0, 0, 0))
+}
+
+row1_grob <- mk_row_grob("Baseline Phenology")
+row2_grob <- mk_row_grob("Mean Flowering Date Shift")
+row3_grob <- mk_row_grob("Mean Flowering Duration Shift") # Or "Mean Flowering\nDuration Shift" if still tight
+row4_grob <- mk_row_grob("Combined Shift")
+
+row_titles_col <- (row1_grob / row2_grob / row3_grob / row4_grob) +
+  plot_layout(heights = c(1.08, 1, 1, 1.12))
+
+plots_grid <- (a1 + b1) / 
+              (a2 + b2) / 
+              (a3 + b3) / 
+              (a4 + b4) +
+  plot_layout(heights = c(1.08, 1, 1, 1.12))
+
+# 6. ASSEMBLE FINAL INTEGRATED LAYOUT WITH BOLD A–H TAGS
+panel_tags <- c(rep("", 4), LETTERS[1:8])
+
+final_grid <- (row_titles_col | plots_grid) +
+  plot_layout(widths = c(0.11, 1), guides = "collect") +
+  plot_annotation(tag_levels = list(panel_tags)) &
+  guides(
+    fill  = guide_legend(order = 1, override.aes = list(alpha = 1, color = NA, linetype = 0)),
+    color = guide_legend(order = 2, override.aes = list(color = "#1A1A1A", linewidth = 1.3))
+  ) &
+  theme(
+    legend.position   = "bottom",
+    legend.box        = "horizontal",
+    legend.title      = element_blank(),
+    legend.text       = element_text(size = 10, face = "bold"),
+    legend.key        = element_blank(),
+    legend.background = element_blank(),
+    plot.tag          = element_text(size = 13, face = "bold", color = "black")
+  )
+
+final_grid
+
+# Save as high-def PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig1_4x2.png",
+  plot = final_grid,
+  width = 8,
+  height = 10,
+  units = "in",
+  device = "png",
+  dpi = 300
+)
+```
+
+### Supp. Fig. A1-A42 - Visualize interpolated data for all 42 sites
+```{r, eval=FALSE}
+taxon_lookup <- ds_tax %>%
+  dplyr::select(taxonID, scientificName) %>%
+  distinct() %>%
+  mutate(
+    clean_name = sub("^((?:\\S+\\s+){1}\\S+).*", "\\1", scientificName)
+  ) %>%
+  dplyr::select(taxonID, clean_name) %>%
+  deframe()
+
+label_color <- viridis::viridis(1, option = "D", begin = 0.5)
+
+# HELPER FUNCTION FOR EACH YEAR PANEL
+plot_site_year_panel <- function(df, yr, colors, ordered_taxa, taxa_labels,
+                                 community_means, species_means,
+                                 show_community = FALSE, y_max = 1.0,
+                                 is_bottom = FALSE, show_legend_this_panel = FALSE) {
+  df_sub <- df %>% filter(year == yr)
+  
+  if (!show_community) {
+    df_sub <- df_sub %>%
+      mutate(taxonID = factor(taxonID, levels = c(ordered_taxa, "Community Total")))
+  } else {
+    df_sub <- df_sub %>%
+      mutate(taxonID = factor(taxonID, levels = c(rev(ordered_taxa), "Community Total")))
+  }
+  
+  fill_alpha <- if (show_community) 0.45 else 0.40
+  line_alpha <- if (show_community) 0.60 else 0.90
+  line_width <- if (show_community) 0.6  else 0.9
+  pos_type   <- if (show_community) "stack" else "identity"
+  
+  p <- ggplot() +
+    geom_area(
+      data = df_sub %>% filter(taxonID != "Community Total"),
+      aes(x = doy, y = prop_interp, fill = taxonID),
+      alpha = fill_alpha, position = pos_type,
+      show.legend = show_legend_this_panel
+    ) +
+    geom_line(
+      data = df_sub %>% filter(taxonID != "Community Total"),
+      aes(x = doy, y = prop_interp, color = taxonID),
+      linewidth = line_width, alpha = line_alpha, position = pos_type,
+      show.legend = FALSE
+    )
+  
+  if (show_community) {
+    comm_mean <- community_means %>% filter(year == yr)
+    
+    p <- p + 
+      geom_line(
+        data = df_sub %>% filter(taxonID == "Community Total"),
+        aes(x = doy, y = prop_interp, color = taxonID),
+        linewidth = 1.3,
+        show.legend = FALSE
+      ) +
+      geom_vline(
+        data = comm_mean,
+        aes(xintercept = mean_doy),
+        color = "#1A1A1A",
+        linetype = "dashed",
+        linewidth = 0.95,
+        show.legend = FALSE
+      )
+  } else {
+    sp_means <- species_means %>% filter(year == yr, !is.na(mean_doy))
+    
+    p <- p +
+      geom_vline(
+        data = sp_means,
+        aes(xintercept = mean_doy, color = taxonID),
+        linetype = "dashed",
+        linewidth = 0.65,
+        alpha = 0.85,
+        show.legend = FALSE
+      )
+  }
+  
+  y_title_text <- if (!show_community) "Proportion Flowering" else NULL
+  
+  p <- p +
+    scale_fill_manual(values = colors[ordered_taxa], breaks = ordered_taxa, labels = taxa_labels) +
+    scale_color_manual(values = colors, guide = "none") +
+    scale_x_continuous(breaks = seq(50, 350, by = 50), expand = c(0, 0)) +
+    scale_y_continuous(expand = c(0, 0)) +
+    coord_cartesian(xlim = c(1, 365), ylim = c(0, y_max)) +
+    labs(x = if (is_bottom) "Day of Year" else NULL, y = y_title_text) +
+    theme_classic(base_size = 11) +
+    theme(
+      plot.title      = element_blank(),
+      axis.line       = element_line(color = "gray30"),
+      axis.title.y    = element_text(size = 10, face = "plain"),
+      panel.grid      = element_blank(),
+      legend.position = "none"
+    )
+  
+  return(p)
+}
+
+# ITERATE OVER ALL SITES & SAVE <SITE>.png
+all_sites_list <- sort(unique(df_daily_interpolated$siteID))
+
+for (target_site in all_sites_list) {
+  message("Generating figure for site: ", target_site)
+  
+  site_daily_species <- df_daily_interpolated %>%
+    filter(siteID == target_site) %>%
+    mutate(
+      year = year(date),
+      doy  = yday(date)
+    )
+  
+  if (nrow(site_daily_species) == 0) next
+  
+  site_community_total <- site_daily_species %>%
+    group_by(siteID, year, doy) %>%
+    summarise(prop_interp = sum(prop_interp, na.rm = TRUE), .groups = "drop") %>%
+    mutate(taxonID = "Community Total")
+  
+  site_plot_data <- bind_rows(
+    site_daily_species %>% dplyr::select(siteID, year, doy, taxonID, prop_interp),
+    site_community_total
+  )
+  
+  community_means <- site_community_total %>%
+    group_by(year) %>%
+    summarise(
+      mean_doy = calc_circular_metrics(doys = doy, weights = prop_interp)$mean_doy,
+      .groups = "drop"
+    ) %>%
+    mutate(taxonID = "Community Total")
+  
+  species_means <- site_daily_species %>%
+    group_by(year, taxonID) %>%
+    summarise(
+      mean_doy = calc_circular_metrics(doys = doy, weights = prop_interp)$mean_doy,
+      .groups = "drop"
+    )
+  
+  years_list <- sort(unique(site_plot_data$year))
+  first_year <- years_list[1]
+  
+  first_year_ordering <- species_means %>%
+    filter(year == first_year, !is.na(mean_doy)) %>%
+    arrange(mean_doy) %>%
+    pull(taxonID)
+  
+  all_taxa <- setdiff(unique(site_daily_species$taxonID), "Community Total")
+  remaining_taxa <- setdiff(all_taxa, first_year_ordering)
+  ordered_taxa <- c(first_year_ordering, remaining_taxa)
+  n_taxa <- length(ordered_taxa)
+  
+  # 4 taxa per row
+  n_legend_rows <- max(1, ceiling(n_taxa / 4))
+  
+  taxa_colors <- viridis::viridis(n_taxa, option = "D", begin = 0.1, end = 0.9)
+  names(taxa_colors) <- ordered_taxa
+  plot_colors <- c(taxa_colors, "Community Total" = "#1A1A1A")
+  
+  taxa_labels <- purrr::map_chr(ordered_taxa, ~ ifelse(.x %in% names(taxon_lookup), taxon_lookup[[.x]], .x))
+  names(taxa_labels) <- ordered_taxa
+  
+  max_y_species   <- max(site_daily_species$prop_interp, na.rm = TRUE) * 1.15
+  max_y_community <- max(site_community_total$prop_interp, na.rm = TRUE) * 1.15
+  
+  plot_list <- list()
+  
+  for (i in seq_along(years_list)) {
+    yr <- years_list[i]
+    is_last_row  <- (i == length(years_list))
+    is_first_row <- (i == 1)
+    
+    p_spec <- plot_site_year_panel(
+      df                     = site_plot_data,
+      yr                     = yr,
+      colors                 = plot_colors,
+      ordered_taxa           = ordered_taxa,
+      taxa_labels            = taxa_labels,
+      community_means        = community_means,
+      species_means          = species_means,
+      show_community         = FALSE,
+      y_max                  = max_y_species,
+      is_bottom              = is_last_row,
+      show_legend_this_panel = is_first_row
+    )
+    
+    p_comm <- plot_site_year_panel(
+      df                     = site_plot_data,
+      yr                     = yr,
+      colors                 = plot_colors,
+      ordered_taxa           = ordered_taxa,
+      taxa_labels            = taxa_labels,
+      community_means        = community_means,
+      species_means          = species_means,
+      show_community         = TRUE,
+      y_max                  = max_y_community,
+      is_bottom              = is_last_row,
+      show_legend_this_panel = FALSE
+    )
+    
+    plot_list[[length(plot_list) + 1]] <- p_spec
+    plot_list[[length(plot_list) + 1]] <- p_comm
+  }
+  
+  grid_multiyear <- wrap_plots(plot_list, ncol = 2, byrow = TRUE)
+  
+  col1_title <- wrap_elements(textGrob(
+    paste0(target_site, ": Species Flowering Curves"),
+    gp = gpar(col = label_color, fontsize = 13, fontface = "bold.italic")
+  ))
+  col2_title <- wrap_elements(textGrob(
+    paste0(target_site, ": Community Flowering Curve"),
+    gp = gpar(col = label_color, fontsize = 13, fontface = "bold.italic")
+  ))
+  
+  row_titles_list <- purrr::map(years_list, ~ {
+    wrap_elements(textGrob(
+      as.character(.x), rot = 90,
+      gp = gpar(col = label_color, fontsize = 11, fontface = "bold.italic")
+    ))
+  })
+  
+  row_titles_col <- Reduce(`/`, row_titles_list)
+  
+  # Keep header proportion constant in inches (~0.32 in) regardless of total figure height
+  n_years <- length(years_list)
+  header_rel_height <- 0.14 / n_years
+  
+  header_row <- (plot_spacer() | col1_title | col2_title) + plot_layout(widths = c(0.04, 1, 1))
+  body_row   <- (row_titles_col | grid_multiyear) + plot_layout(widths = c(0.04, 2))
+  
+  final_site_grid <- (header_row / body_row) + 
+    plot_layout(heights = c(header_rel_height, 1), guides = "collect") &
+    guides(
+      fill = guide_legend(
+        title        = NULL,
+        nrow         = n_legend_rows,
+        byrow        = TRUE,
+        override.aes = list(alpha = 1, color = NA, linetype = 0)
+      ),
+      color = "none"
+    ) &
+    theme(
+      legend.position   = "bottom",
+      legend.box.just   = "center",
+      legend.margin     = ggplot2::margin(t = 4, b = 2, unit = "pt"),
+      legend.spacing.y  = unit(2, "pt"),
+      legend.title      = element_blank(),
+      legend.text       = element_text(size = 9, face = "bold.italic"),
+      legend.key        = element_blank(),
+      legend.background = element_blank()
+    )
+  
+  # Dynamic height calibrated to match ONAQ (4 years + 2 legend rows = 10.0 in)
+  fig_height <- 0.6 + (2.2 * n_years) + (0.3 * n_legend_rows)
+  
+  out_dir <- "~/Desktop/NEON_phenology/site_curves"
+  
+  dir.create(out_dir, showWarnings = FALSE)
+  
+  ggsave(
+    filename = file.path(out_dir, paste0(target_site, ".png")),
+    plot     = final_site_grid,
+    width    = 9,
+    height   = fig_height,
+    units    = "in",
+    device   = "png",
+    dpi      = 300,
+    bg       = "white"
+  )
+}
+```
+
+### Fig. 2 - Methods figure showing relationship between data and conceptual figure
+```{r}
+# TARGET SITE & YEAR
+target_site <- "MOAB"
+target_year <- 2023
+
+# TAXONOMIC LOOKUP TABLE (taxonID -> Truncated Genus species)
+if (!exists("ds_tax")) {
+  ds_tax <- neonOS::getTaxonList("PLANT")
+}
+
+taxon_lookup <- ds_tax %>%
+  select(taxonID, scientificName) %>%
+  distinct() %>%
+  mutate(
+    clean_name = stringr::word(scientificName, 1, 2)
+  ) %>%
+  select(taxonID, clean_name) %>%
+  deframe()
+
+taxon_lookup["Community Total"] <- "Community Total"
+
+# PREPARE INTERPOLATED DATA & COMPUTE METRICS
+site_daily_species <- df_daily_interpolated %>%
+  filter(siteID == target_site) %>%
+  mutate(
+    year = year(date),
+    doy  = yday(date)
+  )
+
+all_doys <- 1:365
+
+# --- A. BASELINE CURVES (Multi-Year Species Means) ---
+df_base_species <- site_daily_species %>%
+  group_by(taxonID, doy) %>%
+  summarise(prop_interp = mean(prop_interp, na.rm = TRUE), .groups = "drop")
+
+df_base_species <- expand_grid(
+  taxonID = unique(df_base_species$taxonID),
+  doy = all_doys
+) %>%
+  left_join(df_base_species, by = c("taxonID", "doy")) %>%
+  mutate(prop_interp = replace_na(prop_interp, 0))
+
+# --- B. TARGET YEAR OBSERVED CURVES ---
+df_2025_species <- site_daily_species %>%
+  filter(year == target_year) %>%
+  select(taxonID, doy, prop_interp)
+
+df_2025_species <- expand_grid(
+  taxonID = unique(df_base_species$taxonID),
+  doy = all_doys
+) %>%
+  left_join(df_2025_species, by = c("taxonID", "doy")) %>%
+  mutate(prop_interp = replace_na(prop_interp, 0))
+
+# --- C. METRICS & SHIFT DELTAS ---
+sp_base_metrics <- df_base_species %>%
+  group_by(taxonID) %>%
+  summarise(
+    base_mean_doy = ifelse(sum(prop_interp) > 0, sum(doy * prop_interp) / sum(prop_interp), NA_real_),
+    .groups       = "drop"
+  )
+
+sp_2025_metrics <- df_2025_species %>%
+  group_by(taxonID) %>%
+  summarise(
+    mean_doy_2025 = ifelse(sum(prop_interp) > 0, sum(doy * prop_interp) / sum(prop_interp), NA_real_),
+    .groups       = "drop"
+  )
+
+sp_shift_meta <- left_join(sp_base_metrics, sp_2025_metrics, by = "taxonID") %>%
+  mutate(
+    doy_shift = ifelse(!is.na(mean_doy_2025) & !is.na(base_mean_doy), round(mean_doy_2025 - base_mean_doy), 0)
+  )
+
+# CONSTRUCT DISENTANGLED SCENARIOS
+df_scen_base <- df_base_species
+
+df_scen_pheno <- df_base_species %>%
+  left_join(sp_shift_meta %>% select(taxonID, doy_shift), by = "taxonID") %>%
+  mutate(doy_new = doy + doy_shift) %>%
+  filter(doy_new >= 1 & doy_new <= 365) %>%
+  select(taxonID, doy = doy_new, prop_interp)
+
+df_scen_pheno <- expand_grid(
+  taxonID = unique(df_base_species$taxonID),
+  doy = all_doys
+) %>%
+  left_join(df_scen_pheno, by = c("taxonID", "doy")) %>%
+  mutate(prop_interp = replace_na(prop_interp, 0))
+
+df_scen_effort <- df_2025_species %>%
+  left_join(sp_shift_meta %>% select(taxonID, doy_shift), by = "taxonID") %>%
+  mutate(doy_new = doy - doy_shift) %>%
+  filter(doy_new >= 1 & doy_new <= 365) %>%
+  select(taxonID, doy = doy_new, prop_interp)
+
+df_scen_effort <- expand_grid(
+  taxonID = unique(df_base_species$taxonID),
+  doy = all_doys
+) %>%
+  left_join(df_scen_effort, by = c("taxonID", "doy")) %>%
+  mutate(prop_interp = replace_na(prop_interp, 0))
+
+df_scen_comb <- df_2025_species
+
+# BIND SCENARIOS & DERIVE COMMUNITY METRICS
+assemble_scenario <- function(sp_df, scenario_name) {
+  comm_df <- sp_df %>%
+    group_by(doy) %>%
+    summarise(prop_interp = sum(prop_interp, na.rm = TRUE), .groups = "drop") %>%
+    mutate(taxonID = "Community Total")
+  
+  bind_rows(sp_df, comm_df) %>%
+    mutate(scenario = scenario_name)
+}
+
+df_scenarios <- bind_rows(
+  assemble_scenario(df_scen_base,   "Baseline"),
+  assemble_scenario(df_scen_pheno,  "Phenological Shift"),
+  assemble_scenario(df_scen_effort, "Flowering Effort Shift"),
+  assemble_scenario(df_scen_comb,   "Combined Shift")
+)
+
+df_base_community <- df_scenarios %>%
+  filter(scenario == "Baseline", taxonID == "Community Total")
+
+base_comm_mean_doy <- df_base_community %>%
+  summarise(mean_doy = sum(doy * prop_interp) / sum(prop_interp)) %>%
+  pull(mean_doy)
+
+# PALETTES & PHENOLOGICAL COLOR ORDERING
+base_year_ordering <- sp_base_metrics %>%
+  filter(!is.na(base_mean_doy)) %>%
+  arrange(base_mean_doy) %>%
+  pull(taxonID)
+
+all_taxa <- setdiff(unique(df_base_species$taxonID), "Community Total")
+remaining_taxa <- setdiff(all_taxa, base_year_ordering)
+ordered_taxa <- c(base_year_ordering, remaining_taxa)
+n_taxa <- length(ordered_taxa)
+
+taxa_colors <- viridis::viridis(n_taxa, option = "D", begin = 0.1, end = 0.9)
+names(taxa_colors) <- ordered_taxa
+
+plot_colors <- c(taxa_colors, "Community Total" = "#1A1A1A")
+label_color <- viridis::viridis(1, option = "D", begin = 0.5)
+
+taxa_labels <- map_chr(ordered_taxa, ~ ifelse(.x %in% names(taxon_lookup), taxon_lookup[[.x]], .x))
+names(taxa_labels) <- ordered_taxa
+
+all_labels <- c(taxa_labels, "Community Total" = "Community Total")
+
+max_y <- max(df_scenarios$prop_interp, na.rm = TRUE) * 1.15
+
+active_doys <- df_scenarios %>% 
+  filter(prop_interp > 0.001) %>% 
+  pull(doy)
+
+min_x_limit <- max(1, floor(min(active_doys, na.rm = TRUE) / 10) * 10 - 20)
+max_x_limit <- min(365, ceiling(max(active_doys, na.rm = TRUE) / 10) * 10 + 20)
+
+# PANEL RENDERING HELPER
+plot_empirical_panel <- function(df_scen, colors, labels_map, baseline_comm_df, baseline_comm_mean, 
+                                 is_baseline = FALSE, show_community = FALSE, 
+                                 include_legend = FALSE, y_max = 1.0, 
+                                 x_limits = c(50, 300), is_bottom = FALSE) {
+  
+  comm_sub <- df_scen %>% filter(taxonID == "Community Total")
+  scen_comm_mean <- ifelse(sum(comm_sub$prop_interp) > 0, 
+                           sum(comm_sub$doy * comm_sub$prop_interp) / sum(comm_sub$prop_interp), 
+                           NA_real_)
+  
+  if (!show_community) {
+    df_scen <- df_scen %>%
+      mutate(taxonID = factor(taxonID, levels = c(ordered_taxa, "Community Total")))
+  } else {
+    df_scen <- df_scen %>%
+      mutate(taxonID = factor(taxonID, levels = c(rev(ordered_taxa), "Community Total")))
+  }
+  
+  fill_alpha <- if (show_community) 0.45 else 0.40
+  line_alpha <- if (show_community) 0.60 else 0.90
+  line_width <- if (show_community) 0.6  else 0.9
+  pos_type   <- if (show_community) "stack" else "identity"
+  
+  p <- ggplot()
+  
+  # A. Left Column: Colored Dashed Species Mean Lines
+  if (!show_community) {
+    sp_means <- df_scen %>%
+      filter(taxonID != "Community Total") %>%
+      group_by(taxonID) %>%
+      summarise(
+        mean_doy = ifelse(sum(prop_interp) > 0, sum(doy * prop_interp) / sum(prop_interp), NA_real_),
+        .groups = "drop"
+      ) %>%
+      filter(!is.na(mean_doy))
+    
+    p <- p + geom_vline(
+      data = sp_means,
+      aes(xintercept = mean_doy, color = taxonID),
+      linetype = "dashed",
+      linewidth = 0.7,
+      alpha = 0.85,
+      show.legend = FALSE
+    )
+  }
+  
+  # B. Right Column: Baseline Reference Line
+  if (show_community && !is.na(baseline_comm_mean)) {
+    p <- p + geom_vline(xintercept = baseline_comm_mean, linetype = "12", color = "gray50", linewidth = 0.9)
+  }
+  
+  # C. Right Column: Red Shift Arrow
+  if (show_community && !is_baseline && !is.na(scen_comm_mean) && !is.na(baseline_comm_mean) && abs(baseline_comm_mean - scen_comm_mean) > 0.5) {
+    p <- p + annotate("segment", x = baseline_comm_mean, xend = scen_comm_mean,
+                      y = y_max * 0.90, yend = y_max * 0.90,
+                      color = "firebrick2", linewidth = 0.9,
+                      lineend = "butt", linejoin = "mitre",
+                      arrow = arrow(length = unit(0.24, "cm"), angle = 25, type = "closed"))
+  }
+  
+  # D. Right Column: Baseline Reference Curve
+  if (show_community && !is_baseline) {
+    p <- p + geom_line(data = baseline_comm_df,
+                       aes(x = doy, y = prop_interp), color = "gray60",
+                       linetype = "solid", linewidth = 0.9, alpha = 0.8)
+  }
+  
+  # E. Right Column: Scenario Mean Line
+  if (show_community && !is_baseline && !is.na(scen_comm_mean)) {
+    p <- p + geom_vline(xintercept = scen_comm_mean, linetype = "dashed", color = "black", linewidth = 0.8)
+  }
+  
+  # F. Species Fills & Outlines (Stacked for Community Column)
+  p <- p +
+    geom_area(data = df_scen %>% filter(taxonID != "Community Total"),
+              aes(x = doy, y = prop_interp, fill = taxonID),
+              alpha = fill_alpha, position = pos_type, show.legend = include_legend) +
+    geom_line(data = df_scen %>% filter(taxonID != "Community Total"),
+              aes(x = doy, y = prop_interp, color = taxonID),
+              linewidth = line_width, alpha = line_alpha, position = pos_type, show.legend = FALSE)
+  
+  # G. Community Aggregate Line
+  if (show_community) {
+    p <- p + geom_line(data = comm_sub,
+                       aes(x = doy, y = prop_interp, color = taxonID),
+                       linewidth = 1.3, key_glyph = "path", show.legend = include_legend)
+  }
+  
+  # H. Formatting & Scales
+  y_title_text <- if (!show_community) "Proportion Flowering" else NULL
+  
+  p <- p +
+    scale_fill_manual(values = colors[ordered_taxa], breaks = ordered_taxa, labels = labels_map[ordered_taxa]) +
+    scale_color_manual(values = colors, breaks = "Community Total") +
+    scale_x_continuous(limits = x_limits, oob = scales::oob_keep,
+                       breaks = seq(x_limits[1], x_limits[2], length.out = 6) %>% round(), expand = c(0, 0)) + 
+    scale_y_continuous(limits = c(0, y_max), oob = scales::oob_keep, expand = c(0, 0)) +
+    labs(x = if (is_bottom) "Day of Year" else NULL, y = y_title_text) +
+    theme_classic(base_size = 11) +
+    theme(plot.title = element_blank(), 
+          axis.line = element_line(color = "gray30"),
+          axis.title.y = element_text(size = 10, face = "plain"),
+          panel.grid = element_blank(), 
+          legend.position = "none")
+  
+  return(p)
+}
+
+# ASSEMBLE GRID
+scenarios_list <- c("Baseline", "Phenological Shift", "Flowering Effort Shift", "Combined Shift")
+panel_plots <- list()
+
+for (i in seq_along(scenarios_list)) {
+  scen <- scenarios_list[i]
+  is_base <- (scen == "Baseline")
+  is_last <- (i == length(scenarios_list))
+  df_curr <- df_scenarios %>% filter(scenario == scen)
+  
+  # LH Panel
+  p_lhs <- plot_empirical_panel(
+    df_scen            = df_curr,
+    colors             = plot_colors,
+    labels_map         = all_labels,
+    baseline_comm_df   = df_base_community,
+    baseline_comm_mean = base_comm_mean_doy,
+    is_baseline        = is_base,
+    show_community     = FALSE,
+    include_legend     = FALSE,
+    y_max              = max_y,
+    x_limits           = c(min_x_limit, max_x_limit),
+    is_bottom          = is_last
+  )
+  
+  # RH Panel
+  p_rhs <- plot_empirical_panel(
+    df_scen            = df_curr,
+    colors             = plot_colors,
+    labels_map         = all_labels,
+    baseline_comm_df   = df_base_community,
+    baseline_comm_mean = base_comm_mean_doy,
+    is_baseline        = is_base,
+    show_community     = TRUE,
+    include_legend     = is_base,
+    y_max              = max_y,
+    x_limits           = c(min_x_limit, max_x_limit),
+    is_bottom          = is_last
+  )
+  
+  panel_plots[[length(panel_plots) + 1]] <- p_lhs
+  panel_plots[[length(panel_plots) + 1]] <- p_rhs
+}
+
+grid_4x2 <- wrap_plots(panel_plots, ncol = 2, byrow = TRUE)
+
+col1_title <- wrap_elements(textGrob(paste0(target_site, ": Species Flowering Curves"), gp = gpar(col = label_color, fontsize = 13, fontface = "bold.italic")))
+col2_title <- wrap_elements(textGrob(paste0(target_site, ": Community Flowering Curve"), gp = gpar(col = label_color, fontsize = 13, fontface = "bold.italic")))
+
+row1_title <- wrap_elements(textGrob("Multi-year Mean Phenology", rot = 90, gp = gpar(col = label_color, fontsize = 10, fontface = "bold.italic")))
+row2_title <- wrap_elements(textGrob("Mean Flowering Date Shift", rot = 90, gp = gpar(col = label_color, fontsize = 10, fontface = "bold.italic")))
+row3_title <- wrap_elements(textGrob("Mean Flowering Duration Shift", rot = 90, gp = gpar(col = label_color, fontsize = 10, fontface = "bold.italic")))
+row4_title <- wrap_elements(textGrob(paste0(target_year, " Phenology"), rot = 90, gp = gpar(col = label_color, fontsize = 10, fontface = "bold.italic")))
+
+row_titles_col <- (row1_title / row2_title / row3_title / row4_title)
+
+# Expanded left margin ratio to 0.07 so the two-line row title is not clipped
+header_row <- (plot_spacer() | col1_title | col2_title) + plot_layout(widths = c(0.07, 1, 1))
+body_row   <- (row_titles_col | grid_4x2) + plot_layout(widths = c(0.07, 2))
+
+final_grid <- (header_row / body_row) + 
+  plot_layout(heights = c(0.03, 1), guides = "collect") &
+  guides(
+    fill  = guide_legend(order = 1, override.aes = list(alpha = 1, color = NA, linetype = 0)),
+    color = guide_legend(order = 2, override.aes = list(color = "#1A1A1A", linewidth = 1.3))
+  ) &
+  theme(
+    legend.position   = "bottom",
+    legend.box        = "horizontal", # Places Community Total side-by-side with species fills
+    legend.title      = element_blank(),
+    legend.text       = element_text(size = 8.5, face = "bold.italic"),
+    legend.key        = element_blank(),
+    legend.background = element_blank()
+  )
+
+# Render
+final_grid
+
+# Save high-resolution PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig2.png",
+  plot = final_grid,
+  width = 10,
+  height = 10.5,
+  units = "in",
+  device = "png",
+  dpi = 300
+)
+```
+
+# ----------------- ORGANIZE RANDOM FOREST PREDICTOR VARIABLES -------------------------
+### Investigate disturbance history across sites using NEON events table information
+```{r}
+# ISOLATE 2019–2025 PHENOLOGY-LOOP DISTURBANCES (FIRE, GRAZING, DROUGHT)
+all_42_sites <- site_model_variability %>%
+  distinct(siteID)
+
+# Filter strictly to 2019–2025 AND events explicitly affecting the phenology loop
+pheno_events_19_25 <- ds_events$sim_eventData %>%
+  mutate(
+    event_year = lubridate::year(startDate),
+    hits_pheno = str_detect(locationID, "phenology\\.phe")
+  ) %>%
+  filter(
+    event_year >= 2019 & event_year <= 2025,
+    hits_pheno
+  )
+
+# Diagnostic: check how many sites have phenology-loop records for each disturbance type
+cat("\n--- PHENOLOGY-LOOP EVENT COUNTS BY TYPE (2019–2025) ---\n")
+print(table(pheno_events_19_25$eventType))
+
+# COMPUTE NUMBER & PROPORTION OF YEARS (OUT OF 7) PER DISTURBANCE TYPE
+n_window_yrs <- length(2019:2025)  # 7 years
+
+disturbance_pheno_19_25 <- all_42_sites %>%
+  left_join(
+    pheno_events_19_25 %>%
+      filter(eventType %in% c("fire", "grazing", "droughtPerceived")),
+    by = "siteID",
+    relationship = "many-to-many"
+  ) %>%
+  group_by(siteID) %>%
+  summarize(
+    # Number of distinct years (0 to 7) on the phenology loop
+    n_fire_yrs_19_25    = n_distinct(event_year[eventType == "fire"], na.rm = TRUE),
+    n_grazing_yrs_19_25 = n_distinct(event_year[eventType == "grazing"], na.rm = TRUE),
+    n_drought_yrs_19_25 = n_distinct(event_year[eventType == "droughtPerceived"], na.rm = TRUE),
+    
+    # Proportion of years (0.00 to 1.00) on the phenology loop
+    prop_fire_yrs_19_25    = n_fire_yrs_19_25 / n_window_yrs,
+    prop_grazing_yrs_19_25 = n_grazing_yrs_19_25 / n_window_yrs,
+    prop_drought_yrs_19_25 = n_drought_yrs_19_25 / n_window_yrs,
+    .groups = "drop"
+  )
+
+# Inspect all sites with at least one phenology-loop disturbance in 2019–2025
+cat("\n--- SITES WITH PHENOLOGY-LOOP DISTURBANCES (2019–2025) ---\n")
+disturbance_pheno_19_25 %>%
+  filter(n_fire_yrs_19_25 > 0 | n_grazing_yrs_19_25 > 0 | n_drought_yrs_19_25 > 0) %>%
+  arrange(desc(n_fire_yrs_19_25), desc(n_drought_yrs_19_25), desc(n_grazing_yrs_19_25)) %>%
+  print(n = 42)
+```
+
+### Get NLCD Land Cover for phenology transects specifically
+```{r}
+individual_locations <- ds_ind %>%
+  # Group by site and plot to find the primary plot per site
+  group_by(siteID, plotID) %>%
+  summarize(
+    n_individuals = n(),
+    latitude = first(decimalLatitude),
+    longitude = first(decimalLongitude),
+    .groups = "drop_last"
+  ) %>%
+  # Keep only the primary plot (the one with the most records) for each site
+  slice_max(n_individuals, n = 1) %>%
+  ungroup() %>%
+  dplyr::select(siteID, latitude, longitude) %>%
+  st_as_sf(coords = c("longitude", "latitude"), crs = 4326)
+
+# Split by coverage area
+alaska_sites  <- c("BARR", "BONA", "DEJU", "HEAL", "TOOL")
+hawaii_sites  <- c("PUUM")
+pr_sites      <- c("GUAN", "LAJA")
+
+ind_L48 <- individual_locations %>%
+  filter(!siteID %in% c(alaska_sites, hawaii_sites, pr_sites))
+ind_AK  <- individual_locations %>%
+  filter(siteID %in% alaska_sites)
+ind_HI  <- individual_locations %>%
+  filter(siteID %in% hawaii_sites)
+ind_PR  <- individual_locations %>%
+  filter(siteID %in% pr_sites)
+
+# Extraction function
+extract_nlcd_individuals <- function(locations, nlcd_raster) {
+  locations_proj <- st_transform(locations, terra::crs(nlcd_raster))
+  nlcd_vals      <- terra::extract(nlcd_raster, locations_proj)
+  locations %>%
+    st_drop_geometry() %>%
+    mutate(nlcd_value = nlcd_vals[, 2])
+}
+
+# Extract NLCD at each individual plant location
+ind_nlcd_L48 <- extract_nlcd_individuals(ind_L48, nlcd_L48_crop)
+
+ind_nlcd_AK <- extract_nlcd_individuals(ind_AK, nlcd_AK)
+
+# HI and PR - CCAP classes don't match exactly
+# condense CCAP to NCLD classes for HI and PR
+ind_nlcd_HI <- extract_nlcd_individuals(ind_HI, ccap_hi) %>%
+  mutate(nlcd_value = case_when(
+    nlcd_value == "Grassland"     ~ "Grassland/Herbaceous",
+    nlcd_value == "Upland Forest" ~ "Evergreen Forest",
+    TRUE                          ~ nlcd_value
+  ))
+
+ind_nlcd_PR <- extract_nlcd_individuals(ind_PR, ccap_pr) %>%
+  mutate(nlcd_value = case_when(
+    nlcd_value == "Grassland"     ~ "Grassland/Herbaceous",
+    nlcd_value == "Upland Forest" ~ "Evergreen Forest",
+    TRUE                          ~ nlcd_value
+  ))
+
+nlcd_sites <- bind_rows(
+  ind_nlcd_L48 %>% dplyr::select(siteID, nlcd_value),
+  ind_nlcd_AK  %>% dplyr::select(siteID, nlcd_value),
+  ind_nlcd_HI  %>% dplyr::select(siteID, nlcd_value),
+  ind_nlcd_PR  %>% dplyr::select(siteID, nlcd_value)
+)
+
+# condense to broad categories from 10 to 4 categories
+nlcd_sites <- nlcd_sites %>%
+  mutate(
+    NLCD_group = fct_collapse(
+      nlcd_value,
+      "Forest"   = c("Evergreen Forest", "Deciduous Forest", "Mixed Forest"),
+      "Open"     = c("Grassland/Herbaceous", "Shrub/Scrub", "Dwarf Shrub"),
+      "Wetland"  = c("Woody Wetlands", "Emergent Herbaceous Wetlands"),
+      "Modified" = c("Pasture/Hay", "Cultivated Crops")
+    ),
+    # Ensure it's stored cleanly as a factor for the GAM math
+    NLCD_group = as.factor(NLCD_group)
+  )
+
+# also create a forested/nonforested category
+nlcd_sites <- nlcd_sites %>%
+  mutate(
+    isForested = fct_collapse(
+      nlcd_value,
+      "Forested"   = c("Evergreen Forest", "Deciduous Forest", "Mixed Forest", "Woody Wetlands"),
+      "Non-Forested"     = c("Grassland/Herbaceous", "Shrub/Scrub", "Dwarf Shrub", "Emergent Herbaceous Wetlands", "Pasture/Hay", "Cultivated Crops")),
+    # Ensure it's stored cleanly as a factor for the GAM math
+    isForested = as.factor(isForested)
+  )
+
+# keep only sites in the final dataset
+nlcd_sites <- nlcd_sites %>%
+  semi_join(community_models, by = "siteID")
+```
+
+### Download Daymet temperature and precip for 1990-2020 climate normals and yearly anomalies for 2021-2025
+Includes commented-out download chunk to run to download climate files
+```{r}
+# using the same main plot centroids as above
+# 1. L48 and Alaska (Combined into 'na' region)
+sites_L48_AK <- bind_rows(ind_L48, ind_AK) %>%
+  mutate(
+    longitude = st_coordinates(.)[, 1],
+    latitude  = st_coordinates(.)[, 2],
+    region    = "na"
+  ) %>%
+  st_drop_geometry() %>%
+  rename(site = siteID) %>%
+  dplyr::select(site, latitude, longitude, region)
+
+# 2. Hawaii
+sites_HI <- ind_HI %>%
+  mutate(
+    longitude = st_coordinates(.)[, 1],
+    latitude  = st_coordinates(.)[, 2],
+    region    = "hi"
+  ) %>%
+  st_drop_geometry() %>%
+  rename(site = siteID) %>%
+  dplyr::select(site, latitude, longitude, region)
+
+# 3. Puerto Rico
+sites_PR <- ind_PR %>%
+  mutate(
+    longitude = st_coordinates(.)[, 1],
+    latitude  = st_coordinates(.)[, 2],
+    region    = "pr"
+  ) %>%
+  st_drop_geometry() %>%
+  rename(site = siteID) %>%
+  dplyr::select(site, latitude, longitude, region)
+
+# # Daymet download
+# library(daymetr)
+# 
+# # Create the output directory for your weather data
+# dir.create("daymet_raw_v3", showWarnings = FALSE)
+# 
+# # 1. Lower 48 & Alaska
+# # Save to a temporary CSV file first
+# write_csv(sites_L48_AK, "temp_sites_L48_AK.csv")
+# # Pass the file path into the function
+# download_daymet_batch(
+#   file_location = "temp_sites_L48_AK.csv",
+#   start = 1990, end = 2025,
+#   internal = FALSE,
+#   path = "daymet_raw_v3"
+# )
+# 
+# # 2. Hawaii
+# write_csv(sites_HI, "temp_sites_HI.csv")
+# download_daymet_batch(
+#   file_location = "temp_sites_HI.csv",
+#   start = 1990, end = 2025,
+#   internal = FALSE,
+#   path = "daymet_raw_v3"
+# )
+# 
+# # 3. Puerto Rico
+# write_csv(sites_PR, "temp_sites_PR.csv")
+# download_daymet_batch(
+#   file_location = "temp_sites_PR.csv",
+#   start = 1990, end = 2025,
+#   internal = FALSE,
+#   path = "daymet_raw_v3"
+# )
+# 
+# # Clean up the temporary coordinate files from your working directory when done
+# file.remove(c("temp_sites_L48_AK.csv", "temp_sites_HI.csv", "temp_sites_PR.csv"))
+
+# Locate all downloaded CSV files
+# Target the relative folder path
+target_dir <- "~/Desktop/NEON_phenology/daymet_raw_v3"
+
+# Locate all downloaded CSV files
+csv_files <- list.files(target_dir, pattern = "\\.csv$", full.names = TRUE)
+
+# Loop through and stack them
+all_site_weather <- map_df(csv_files, function(file) {
+  lines <- readLines(file)
+  header_row <- which(str_detect(lines, "^year"))
+  
+  read_csv(file, skip = header_row - 1, show_col_types = FALSE) %>%
+    # Dynamically targets the columns by their text strings, ignoring position
+    rename(
+      year  = year,
+      yday  = yday,
+      prcp  = contains("prcp"),
+      tmax  = contains("tmax"),
+      tmin  = contains("tmin"),
+      dayl  = contains("dayl")
+    ) %>%
+    mutate(site = str_extract(basename(file), "^[A-Z]{4}")) %>%
+    dplyr::select(site, year, yday, prcp, tmax, tmin, dayl)
+})
+
+# First, convert daily data into MONTHLY values per year
+# This is required to compute BIOCLIM-style seasonality
+monthly_summaries <- all_site_weather %>%
+  mutate(
+    tmean = (tmax + tmin) / 2,
+    # Map day of year (yday) to a rough month framework safely across Leap/Non-Leap years
+    date = as.Date(yday - 1, origin = paste0(year, "-01-01")),
+    month = month(date)
+  ) %>%
+  group_by(site, year, month) %>%
+  summarize(
+    mon_mean_temp  = mean(tmean, na.rm = TRUE),
+    mon_total_prcp = sum(prcp, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Roll up monthly data into ANNUAL summaries including BIOCLIM seasonality metrics
+annual_summaries <- monthly_summaries %>%
+  group_by(site, year) %>%
+  summarize(
+    ann_mean_temp    = mean(mon_mean_temp, na.rm = TRUE),
+    ann_total_prcp   = sum(mon_total_prcp, na.rm = TRUE),
+    
+    # BIO4 = Standard Deviation of monthly means * 100
+    ann_temp_season  = sd(mon_mean_temp, na.rm = TRUE) * 100,
+    
+    # BIO15 = Coefficient of Variation (CV) of monthly totals
+    # (SD of monthly totals / (Mean of monthly totals + 1)) * 100
+    ann_prcp_season  = (sd(mon_total_prcp, na.rm = TRUE) / (mean(mon_total_prcp, na.rm = TRUE) + 1)) * 100,
+    
+    .groups = "drop"
+  )
+
+
+# Calculate 1990-2020 Climatic Normals (including baseline seasonality)
+df_normals <- annual_summaries %>%
+  filter(year >= 1990 & year <= 2020) %>%
+  group_by(site) %>%
+  summarize(
+    normal_ann_temp      = mean(ann_mean_temp, na.rm = TRUE),
+    normal_ann_prcp      = mean(ann_total_prcp, na.rm = TRUE),
+    normal_temp_season   = mean(ann_temp_season, na.rm = TRUE), # 30-yr Normal BIO4
+    normal_prcp_season   = mean(ann_prcp_season, na.rm = TRUE), # 30-yr Normal BIO15
+    .groups = "drop"
+  )
+
+# Extract 2021-2025 sampling window anomalies along with baseline seasonality normals
+df_anomalies <- annual_summaries %>%
+  filter(year >= 2021 & year <= 2025) %>%
+  left_join(df_normals, by = "site") %>%
+  mutate(
+    temp_anomaly    = ann_mean_temp - normal_ann_temp,
+    prcp_anomaly    = ann_total_prcp - normal_ann_prcp
+  ) %>%
+  dplyr::select(
+    site, 
+    year, 
+    normal_ann_temp,    # Spatial baseline temperature
+    normal_temp_season, # Baseline Temp Seasonality (BIO4)
+    temp_anomaly,       # Yearly temperature deviation
+    normal_ann_prcp,    # Spatial baseline precipitation
+    normal_prcp_season, # Baseline Precip Seasonality (BIO15)
+    prcp_anomaly      # Yearly precipitation deviation
+  )
+
+df_anomalies <- df_anomalies %>% 
+  rename(siteID = site)  %>% semi_join(
+    community_models %>% dplyr::select(siteID, year),
+    by = c("siteID", "year")
+  )
+
+# add spatial information back into df_anomalies
+# Combine all regional site coordinate tables into one lookup
+all_site_coords <- bind_rows(sites_L48_AK, sites_HI, sites_PR) %>%
+  rename(siteID = site) %>%
+  distinct(siteID, .keep_all = TRUE)
+
+# Join latitude, longitude (and optionally region) into df_anomalies
+df_anomalies <- df_anomalies %>%
+  left_join(
+    all_site_coords %>% dplyr::select(siteID, latitude, longitude), # add 'region' here if needed
+    by = "siteID"
+  )
+```
+
+### Phylogenetic relatedness of plants in phenology loop
+```{r}
+# SELECTED MANUAL SYNONYM MAPPING (8 TARGETED TAXA)
+synonym_lookup <- tibble::tribble(
+  ~species_user,                 ~species_tree,            ~genus_tree,   ~family_tree,
+  "Mycelis_muralis",            "Lactuca_muralis",        "Lactuca",     "Asteraceae",
+  "Oligoneuron_rigidum",         "Solidago_rigida",        "Solidago",    "Asteraceae",
+  "Psoralidium_tenuiflorum",     "Pediomelum_tenuiflorum", "Pediomelum",  "Fabaceae",
+  "Achnatherum_hymenoides",      "Oryzopsis_hymenoides",   "Oryzopsis",   "Poaceae",
+  "Microlaena_stipoides",        "Ehrharta_stipoides",     "Ehrharta",    "Poaceae",
+  "Pascopyrum_smithii",          "Elymus_smithii",         "Elymus",      "Poaceae",
+  "Pleuraphis_jamesii",          "Hilaria_jamesii",        "Hilaria",     "Poaceae",
+  "Poncirus_trifoliata",         "Citrus_trifoliata",      "Citrus",      "Rutaceae"
+)
+
+# PREPARE CLEAN TAXONOMY & HARMONIZE FAMILIES
+ds_tax_clean <- ds_tax %>%
+  filter(taxonTypeCode == "PLANT" | is.na(taxonTypeCode)) %>%
+  select(taxonID, scientificName, genus, family) %>%
+  distinct(taxonID, .keep_all = TRUE) %>%
+  mutate(
+    species_user = sub("^((?:\\S+\\s+){1}\\S+).*", "\\1", scientificName),
+    species_user = gsub(" ", "_", species_user)
+  )
+
+# Get official TPL megatree genus-family mapping
+megatree_genus_family <- nodes.info.1.TPL %>%
+  select(genus, family) %>%
+  distinct(genus, .keep_all = TRUE)
+
+site_species_clean_fixed <- pheno_all %>%
+  filter(!is.na(taxonID)) %>%
+  distinct(siteID, taxonID) %>%
+  left_join(ds_tax_clean, by = "taxonID") %>%
+  filter(!is.na(species_user), !is.na(family), !is.na(genus)) %>%
+  # A. Apply selected synonym overrides
+  left_join(synonym_lookup, by = "species_user") %>%
+  mutate(
+    species = ifelse(!is.na(species_tree), species_tree, species_user),
+    genus   = ifelse(!is.na(genus_tree), genus_tree, genus),
+    family  = ifelse(!is.na(family_tree), family_tree, family)
+  ) %>%
+  select(-species_tree, -genus_tree, -family_tree) %>%
+  # B. Apply APG Family Harmonization for all taxa (handles megatree family bindings)
+  left_join(megatree_genus_family, by = "genus", suffix = c("_user", "_tree")) %>%
+  mutate(family = ifelse(!is.na(family_tree), family_tree, family_user)) %>%
+  select(siteID, taxonID, species, genus, family)
+
+# Master unique species list for tree building
+master_sp_list_fixed <- site_species_clean_fixed %>%
+  distinct(species, genus, family)
+
+# CHECK BINDING STATUS
+megatree_tips       <- GBOTB.extended.TPL$tip.label
+megatree_tip_genera <- unique(sub("_.*", "", megatree_tips))
+valid_tree_genera   <- unique(c(nodes.info.1.TPL$genus, megatree_tip_genera))
+
+unmatched_to_family <- master_sp_list_fixed %>%
+  filter(
+    !species %in% megatree_tips,
+    !genus %in% valid_tree_genera
+  )
+
+cat("\n===================================================\n")
+cat("TAXONOMY AUDIT: Found", nrow(unmatched_to_family), "taxa falling back to family stem.\n")
+cat("===================================================\n\n")
+
+if (nrow(unmatched_to_family) > 0) {
+  print(unmatched_to_family, n = 50)
+}
+
+# BUILD MASTER TREE ONCE & PRE-COMPUTE COPHENETIC MATRIX
+master_tree <- phylo.maker(
+  sp.list   = master_sp_list_fixed,
+  tree      = GBOTB.extended.TPL,
+  nodes     = nodes.info.1.TPL,
+  scenarios = "S3"
+)$scenario.3
+
+master_dist_mat <- cophenetic(master_tree)
+
+# FAST INSTANT DIVERGENCE METRICS PER SITE
+calc_site_divergence_fast <- function(target_site, site_df, dist_mat) {
+  site_taxa <- site_df %>%
+    filter(siteID == target_site) %>%
+    pull(species) %>%
+    unique()
+  
+  valid_tips <- intersect(site_taxa, rownames(dist_mat))
+  n_sp <- length(valid_tips)
+  
+  if (n_sp < 2) {
+    return(tibble(siteID = target_site, n_species = n_sp, mean_divergence_mya = NA_real_))
+  }
+  
+  # Instant vector-based sub-matrix slice
+  sub_dist <- dist_mat[valid_tips, valid_tips]
+  pair_divergence_times <- sub_dist[upper.tri(sub_dist)] / 2
+  
+  tibble(
+    siteID              = target_site,
+    n_species           = n_sp,
+    mean_divergence_mya = round(mean(pair_divergence_times), 2)
+  )
+}
+
+# Run across all NEON sites
+all_sites <- sort(unique(site_species_clean_fixed$siteID))
+neon_site_divergence <- map_dfr(all_sites, ~ calc_site_divergence_fast(.x, site_species_clean_fixed, master_dist_mat))
+
+# Print summary table
+print(neon_site_divergence, n = 60)
+
+# how many species were included? 
+total_monitored_species <- site_species_clean_fixed %>%
+  summarize(
+    n_unique_species = n_distinct(species),
+    n_unique_genera  = n_distinct(genus),
+    n_unique_families = n_distinct(family),
+    total_sites      = n_distinct(siteID)
+  )
+
+print(total_monitored_species)
+
+# Save phylogenies and list of monitored species
+# 1. Primary archival format: Newick (universal plain-text tree format)
+# Readable by R (ape::read.tree), Python (Biopython/ete3), FigTree, iTOL, etc.
+ape::write.tree(
+  master_tree,
+  file = "data/NEON_phenology_master_tree_S3.tre"
+)
+
+# 2. Optional R-native format (fast, preserves exact R phylo object attributes)
+saveRDS(
+  master_tree,
+  file = "data/NEON_phenology_master_tree_S3.rds"
+)
+
+# 3. Companion metadata table: exact species list & family-stem fallback audit
+# Lets researchers verify taxonomy matching and see which taxa were bound as polytomies
+write_csv(
+  master_sp_list_fixed,
+  file = "data/NEON_phenology_master_species_list.csv"
+)
+```
+
+### Plant diversity at NEON sites - including woody and non-woody species
+```{r}
+# Filter non-woody plant dataset
+div_filtered <- ds_div %>%
+  filter(
+    !is.na(taxonID),
+    !is.na(endDate),
+    !is.na(scientificName),
+    siteID %in% unique(pheno_all$siteID),
+    # Case-insensitive rank check + fallback to binomial format
+    tolower(taxonRank) %in% c("species", "subspecies", "variety") | 
+      (is.na(taxonRank) & str_detect(trimws(scientificName), "^\\S+\\s+\\S+"))
+  ) %>%
+  mutate(
+    year = year(as.Date(endDate)),
+    species_user = sub("^((?:\\S+\\s+){1}\\S+).*", "\\1", scientificName),
+    species_user = gsub(" ", "_", species_user)
+  ) %>%
+  filter(year >= 2019 & year <= 2024) %>%
+  left_join(synonym_lookup, by = "species_user") %>%
+  mutate(
+    species = ifelse(!is.na(species_tree), species_tree, species_user)
+  ) %>%
+  select(siteID, plotID, subplotID, date = endDate, year, taxonID, species)
+
+
+# Woody species
+# Define live plant status codes
+live_codes <- c(
+  "Live", "Live, broken bole", "Live, disease damaged",
+  "Live, insect damaged", "Live, other damage", "Live, physically damaged"
+)
+
+# Create deduplicated taxon lookup from ds_reg
+taxon_lookup_newest <- ds_reg %>%
+  filter(!is.na(taxonID)) %>%
+  arrange(individualID, desc(as.Date(date))) %>%
+  group_by(individualID) %>%
+  slice(1) %>%
+  ungroup() %>%
+  dplyr::select(individualID, taxonID, scientificName)
+
+# Create clean taxonomy reference from ds_tax 
+tax_map <- ds_tax %>%
+  dplyr::select(taxonID, acceptedTaxonID, taxonRank, genus, family) %>%
+  distinct()
+
+# Join, filter, and synonymize woody data
+woody_filtered <- ds_woody %>%
+  # Filter live plant statuses and dates (2019 - 2024)
+  filter(
+    !is.na(date),
+    plantStatus %in% live_codes,
+    siteID %in% unique(pheno_all$siteID)
+  ) %>%
+  mutate(year = year(as.Date(date))) %>%
+  filter(year >= 2019 & year <= 2024) %>%
+  # Join individual identity from ds_reg
+  left_join(taxon_lookup_newest, by = "individualID") %>%
+  # Join master taxonomy details from ds_tax
+  left_join(tax_map, by = "taxonID") %>%
+  mutate(final_id = coalesce(acceptedTaxonID, taxonID)) %>%
+  # Keep high-resolution taxonomy only (Species level or finer)
+  filter(
+    !is.na(scientificName),
+    tolower(taxonRank) %in% c("species", "subspecies", "variety"),
+    !grepl("/", final_id)
+  ) %>%
+  # Format binomials to match tree backbone (Genus_species)
+  mutate(
+    species_user = sub("^((?:\\S+\\s+){1}\\S+).*", "\\1", scientificName),
+    species_user = gsub(" ", "_", species_user)
+  ) %>%
+  # Apply targeted manual synonym overrides
+  left_join(synonym_lookup, by = "species_user") %>%
+  mutate(
+    species = ifelse(!is.na(species_tree), species_tree, species_user)
+  ) %>%
+  dplyr::select(siteID, plotID, individualID, date, year, plantStatus, taxonID = final_id, species)
+
+cat("Filtered live woody stem observations (2019-2024):", nrow(woody_filtered), "\n")
+
+
+# POOL INCIDENCES AND CALCULATE TOTAL SAMPLING UNITS (T) PER SITE
+# Non-woody incidences and total sampling units
+div_events <- div_filtered %>%
+  mutate(event_unit = paste(plotID, subplotID, date, sep = "_"))
+
+T_div <- div_events %>%
+  group_by(siteID) %>%
+  summarize(T_div = n_distinct(event_unit), .groups = "drop")
+
+div_occurrences <- div_events %>%
+  distinct(siteID, species, event_unit) %>%
+  group_by(siteID, species) %>%
+  summarize(n_incidences_div = n(), .groups = "drop")
+
+# Woody incidences and total sampling units
+woody_events <- woody_filtered %>%
+  mutate(event_unit = paste(plotID, date, sep = "_"))
+
+T_woody <- woody_events %>%
+  group_by(siteID) %>%
+  summarize(T_woody = n_distinct(event_unit), .groups = "drop")
+
+woody_occurrences <- woody_events %>%
+  distinct(siteID, species, event_unit) %>%
+  group_by(siteID, species) %>%
+  summarize(n_incidences_woody = n(), .groups = "drop")
+
+# Combine species incidences
+combined_plant_incidences <- full_join(
+  div_occurrences, 
+  woody_occurrences, 
+  by = c("siteID", "species")
+) %>%
+  mutate(
+    n_incidences_div   = replace_na(n_incidences_div, 0),
+    n_incidences_woody = replace_na(n_incidences_woody, 0),
+    total_incidences   = n_incidences_div + n_incidences_woody
+  ) %>%
+  filter(total_incidences > 0)
+
+# Calculate total combined sampling units (T) per site
+site_T_lookup <- full_join(T_div, T_woody, by = "siteID") %>%
+  mutate(
+    T_div   = replace_na(T_div, 0),
+    T_woody = replace_na(T_woody, 0),
+    T_total = T_div + T_woody
+  )
+
+# RUN CHAO1 ESTIMATION WITH POSITIONAL COLUMN EXTRACTION
+unique_sites <- sort(unique(combined_plant_incidences$siteID))
+
+unified_richness_results <- map_dfr(unique_sites, function(site) {
+  
+  # Extract species incidences for site
+  species_counts <- combined_plant_incidences %>%
+    filter(siteID == site) %>%
+    pull(total_incidences)
+  
+  # Extract total sampling units (T) for site
+  T_val <- site_T_lookup %>%
+    filter(siteID == site) %>%
+    pull(T_total)
+  
+  if (length(species_counts) == 0 || length(T_val) == 0) return(NULL)
+  
+  # Prepend T_val as first entry required by datatype = "incidence_freq"
+  counts_vector <- c(T_val, species_counts)
+  
+  # Run iNEXT functions
+  est_df  <- ChaoRichness(counts_vector, datatype = "incidence_freq")
+  info_df <- DataInfo(counts_vector, datatype = "incidence_freq")
+  
+  # Extract using robust 1-based column positioning:
+  # Col 1: Observed | Col 2: Estimator | Col 3: s.e.
+  tibble(
+    siteID          = site,
+    S_obs_total     = as.numeric(est_df[1, 1]),
+    Chao1_Combined  = round(as.numeric(est_df[1, 2]), 1),
+    Chao1_SE        = round(as.numeric(est_df[1, 3]), 2),
+    Sample_Coverage = round(as.numeric(info_df$SC[1]), 4)
+  )
+})
+
+# Display site richness results
+print(unified_richness_results, n = 60)
+
+
+# Calculate non-woody (ds_div) annual sampling bouts per site
+div_bouts_annual <- div_filtered %>%
+  distinct(siteID, year, date) %>%
+  group_by(siteID, year) %>%
+  summarize(div_bouts = n(), .groups = "drop")
+
+# Calculate woody (ds_woody) annual sampling bouts per site
+woody_bouts_annual <- woody_filtered %>%
+  distinct(siteID, year, date) %>%
+  group_by(siteID, year) %>%
+  summarize(woody_bouts = n(), .groups = "drop")
+
+# Combine annual survey effort across protocols per site
+site_annual_surveys <- full_join(
+  div_bouts_annual, 
+  woody_bouts_annual, 
+  by = c("siteID", "year")
+) %>%
+  mutate(
+    div_bouts   = replace_na(div_bouts, 0),
+    woody_bouts = replace_na(woody_bouts, 0),
+    total_bouts = div_bouts + woody_bouts
+  )
+
+# Summarize per site (mean annual bouts across the 2019-2024 window)
+site_survey_summary <- site_annual_surveys %>%
+  group_by(siteID) %>%
+  summarize(
+    mean_annual_bouts = round(mean(total_bouts), 2),
+    min_annual_bouts  = min(total_bouts),
+    max_annual_bouts  = max(total_bouts),
+    .groups = "drop"
+  )
+
+# Overall summary across all qualified sites
+network_survey_stats <- site_survey_summary %>%
+  summarize(
+    overall_mean_annual_bouts = round(mean(mean_annual_bouts), 2),
+    overall_min_bouts  = min(min_annual_bouts),
+    overall_max_bouts  = max(max_annual_bouts),
+    mean_div_bouts     = round(mean(div_bouts_annual$div_bouts), 2),
+    mean_woody_bouts   = round(mean(woody_bouts_annual$woody_bouts), 2)
+  )
+
+print(network_survey_stats)
+print(site_survey_summary, n = 60)
+```
+
+### Add Pielou's Evenness of baseline flowering effort
+```{r}
+biotic_evenness <- df_species_year %>%
+  distinct(siteID, taxonID, auc_baseline) %>%
+  filter(!is.na(auc_baseline), auc_baseline > 0) %>%
+  group_by(siteID) %>%
+  summarize(
+    n_sp_auc     = n(),
+    total_auc    = sum(auc_baseline),
+    shannon_auc  = -sum((auc_baseline / total_auc) * log(auc_baseline / total_auc)),
+    evenness_auc = ifelse(n_sp_auc > 1, shannon_auc / log(n_sp_auc), 0),
+    .groups      = "drop"
+  ) %>%
+  dplyr::select(siteID, evenness_auc)
+```
+
+### Aggregate predictors into one df and create summarized version
+```{r}
+# AGGREGATE PREDICTORS INTO ONE DF AND CREATE SITE-LEVEL SUMMARIZED VERSION
+# Summarize species count per site
+species_counts <- pheno_all %>%
+  group_by(siteID) %>%
+  summarize(
+    n_valid_species = n_distinct(taxonID),
+    .groups = "drop"
+  )
+
+# Build site-year predictor table
+df_predictors <- df_anomalies %>%
+  left_join(nlcd_sites, by = "siteID") %>%
+  left_join(
+    site_year_status_matrix %>% 
+      dplyr::select(siteID, year, pct_missed_uncertain),
+    by = c("siteID", "year")
+  ) %>%
+  left_join(species_counts, by = "siteID") %>% 
+  left_join(
+    neon_site_divergence %>% dplyr::select(siteID, mean_divergence_mya),
+    by = "siteID"
+  ) %>% 
+  left_join(
+    unified_richness_results %>% dplyr::select(siteID, Chao1_Combined),
+    by = "siteID"
+  ) %>%
+  left_join(biotic_evenness, by = "siteID")
+
+# Make site-level summarized version (one entry per site for Random Forests)
+df_predictors_summary <- df_predictors %>%
+  group_by(siteID) %>%
+  summarize(
+    # A. Constant site attributes
+    normal_ann_temp     = first(normal_ann_temp),
+    normal_temp_season  = first(normal_temp_season),
+    normal_ann_prcp     = first(normal_ann_prcp),
+    normal_prcp_season  = first(normal_prcp_season),
+    nlcd_value          = first(nlcd_value),
+    NLCD_group          = first(NLCD_group),
+    isForested          = first(isForested),
+    n_valid_species     = first(n_valid_species),
+    mean_divergence_mya = first(mean_divergence_mya),
+    Chao1_Combined      = first(Chao1_Combined),
+    evenness_auc        = first(evenness_auc),
+    # Retained strictly for post-hoc Moran's I spatial diagnostics
+    latitude            = first(latitude),
+    longitude           = first(longitude),
+    
+    # B. Climate anomaly variability across survey years (CV computed directly)
+    temp_anomaly_sd     = sd(temp_anomaly, na.rm = TRUE),
+    prcp_anomaly_cv     = sd(prcp_anomaly, na.rm = TRUE) / first(normal_ann_prcp),
+
+    # C. Sampling uncertainty & duration across survey years
+    pct_missed_uncertain_mean = mean(pct_missed_uncertain, na.rm = TRUE),
+    pct_missed_uncertain_sd   = sd(pct_missed_uncertain, na.rm = TRUE),
+    n_years                   = n(),
+    
+    .groups = "drop"
+  ) %>%
+  # D. Join standardized 2019–2025 phenology-loop disturbance counts & proportions
+  left_join(disturbance_pheno_19_25, by = "siteID")
+```
+
+# Create synergy index, merge phenology data and predictors
+```{r}
+# Calculate Synergy Index (ln S) across sites
+synergy_data <- site_model_variability %>%
+  mutate(
+    var_expected = var_plasticity_doy + var_effort_doy,
+    ln_synergy   = log(var_full_doy / var_expected),
+    interaction_type = if_else(
+      ln_synergy > 0,
+      "Synergy (Amplification)",
+      "Antagonism (Buffering)"
+    ),
+    interaction_type = factor(
+      interaction_type,
+      levels = c("Synergy (Amplification)", "Antagonism (Buffering)")
+    )
+  ) %>%
+  dplyr::select(siteID, var_expected, ln_synergy, interaction_type)
+
+all_cols_data <- site_model_variability %>%
+  full_join(
+    synergy_data %>% dplyr::select(siteID, ln_synergy, interaction_type), 
+    by = "siteID"
+  ) %>%
+  full_join(df_predictors_summary, by = "siteID")
+```
+
+# ----------------- SAVE INTERMEDIATE DATA FILE ---------------------------
+```{r}
+archive_cols <- c(
+  "siteID", "latitude", "longitude",
+  "cv_full_doy", "cv_plasticity_doy", "cv_effort_doy", "lvr_doy", "ln_synergy",
+  "normal_ann_temp", "normal_temp_season", "temp_anomaly_sd",
+  "normal_ann_prcp", "normal_prcp_season", "prcp_anomaly_cv",
+  "isForested", "prop_fire_yrs_19_25", "prop_grazing_yrs_19_25", "prop_drought_yrs_19_25",
+  "mean_divergence_mya", "Chao1_Combined", "evenness_auc",
+  "pct_missed_uncertain_mean", "n_years", "n_valid_species"
+)
+
+full_data <- site_model_variability %>%
+  full_join(synergy_data %>% dplyr::select(siteID, ln_synergy), by = "siteID") %>%
+  full_join(df_predictors_summary, by = "siteID") %>%
+  dplyr::select(all_of(archive_cols))
+
+write_csv(full_data, "~/Desktop/NEON_phenology/NEON_phenology_data_20261210.csv")
+```
+
+# ----------------- LOAD INTERMEDIATE DATA FILE (CAN BEGIN HERE) ---------------------------
+```{r}
+# Load archived 24-column site summary dataset
+full_data <- read_csv("~/Desktop/NEON_phenology/NEON_phenology_data_20261210.csv",
+                      show_col_types = FALSE) %>%
+  mutate(isForested = as.factor(isForested))
+```
+
+# ----------------- CHECK FOR COLLINEARITY OF PREDICTORS AND RUN RF MODEL -------------------------
+
+### Look for collinearity among predictors
+```{r}
+# 2. CHECK COLLINEARITY & DEFINE FINAL MECHANISTIC PREDICTOR LIST
+# Select candidate predictors of interest
+candidate_predictors <- c(
+  # Climate
+  "normal_ann_temp", "normal_temp_season", "temp_anomaly_sd",
+  "normal_ann_prcp", "normal_prcp_season", "prcp_anomaly_cv",
+  # Land Cover & 2019–2025 Phenology-Loop Disturbance Proportions
+  "isForested", "prop_fire_yrs_19_25", "prop_grazing_yrs_19_25", "prop_drought_yrs_19_25",
+  # Biotic & Community Structure
+  "mean_divergence_mya", "Chao1_Combined", "evenness_auc",
+  # Data Quality / Validation
+  "pct_missed_uncertain_mean", "n_years", "n_valid_species"
+)
+
+# Drop any zero-variance disturbance predictors
+zero_var_dist <- candidate_predictors[
+  sapply(full_data[candidate_predictors], function(x) is.numeric(x) && sd(x, na.rm = TRUE) == 0)
+]
+if (length(zero_var_dist) > 0) {
+  cat("Dropping zero-variance disturbance predictors (all 0s on phenology loop):",
+      paste(zero_var_dist, collapse = ", "), "\n")
+  candidate_predictors <- setdiff(candidate_predictors, zero_var_dist)
+}
+
+# Initial pairwise correlation check (|r| >= 0.60)
+num_preds <- full_data %>%
+  dplyr::select(all_of(candidate_predictors)) %>%
+  dplyr::select(where(is.numeric))
+
+cor_matrix <- cor(num_preds, use = "pairwise.complete.obs")
+
+high_cor_pairs <- as.data.frame(as.table(cor_matrix)) %>%
+  rename(Var1 = Var1, Var2 = Var2, r = Freq) %>%
+  filter(Var1 != Var2) %>%
+  mutate(abs_r = abs(r)) %>%
+  filter(abs_r >= 0.60) %>%
+  arrange(desc(abs_r)) %>%
+  filter(!duplicated(paste0(pmin(as.character(Var1), as.character(Var2)), 
+                            pmax(as.character(Var1), as.character(Var2)))))
+
+cat("\nInitial candidate predictor pairs with |r| >= 0.60:\n")
+print(high_cor_pairs)
+
+# Format factors cleanly (keeps latitude/longitude in full_data_clean for Moran's I)
+full_data_clean <- full_data %>%
+  mutate(isForested = as.factor(isForested))
+
+# Final decorrelated predictor list (drops normal_temp_season due to |r| >= 0.60 with temp)
+edited_predictors <- setdiff(
+  c(
+    # Macroclimate
+    "normal_ann_temp",
+    "temp_anomaly_sd",
+    "normal_ann_prcp",
+    "normal_prcp_season",
+    "prcp_anomaly_cv",
+    # Land Cover & 2019–2025 Phenology-Loop Disturbances
+    "isForested",
+    "prop_fire_yrs_19_25",
+    "prop_grazing_yrs_19_25",
+    "prop_drought_yrs_19_25",
+    # Biotic & Community Structure
+    "mean_divergence_mya",
+    "Chao1_Combined",
+    "evenness_auc",
+    # Data Quality / Validation Controls
+    "pct_missed_uncertain_mean",
+    "n_valid_species",
+    "n_years"
+  ),
+  zero_var_dist
+)
+
+predictor_labels <- c(
+  "normal_ann_temp"           = "Mean Annual Temperature (°C)",
+  "temp_anomaly_sd"           = "Interannual Temperature Volatility (SD)",
+  "normal_ann_prcp"           = "Mean Annual Precipitation (mm)",
+  "normal_prcp_season"        = "Precipitation Seasonality",
+  "prcp_anomaly_cv"           = "Interannual Precipitation Volatility (CV)",
+  "isForested"                = "Forested",
+  "prop_fire_yrs_19_25"       = "Phenology-Loop Fire Frequency",
+  "prop_grazing_yrs_19_25"    = "Phenology-Loop Grazing Frequency",
+  "prop_drought_yrs_19_25"    = "Phenology-Loop Drought Frequency",
+  "mean_divergence_mya"       = "Mean Divergence Time (MYA)",
+  "Chao1_Combined"            = "Site Species Richness",
+  "evenness_auc"              = "Flowering Evenness (J')",
+  "pct_missed_uncertain_mean" = "Mean Observation Uncertainty (%)",
+  "n_valid_species"           = "Monitored Species Richness",
+  "n_years"                   = "Sampling Duration (Years)",
+  "latitude"                  = "Latitude",
+  "longitude"                 = "Longitude"
+)
+
+# Verify final collinearity check (|r| >= 0.60)
+num_edited <- full_data_clean %>% 
+  dplyr::select(all_of(edited_predictors)) %>% 
+  dplyr::select(where(is.numeric))
+
+cor_matrix_clean <- cor(num_edited, use = "pairwise.complete.obs")
+
+high_cor_clean <- as.data.frame(as.table(cor_matrix_clean)) %>%
+  rename(Var1 = Var1, Var2 = Var2, r = Freq) %>%
+  filter(Var1 != Var2) %>%
+  mutate(abs_r = abs(r)) %>%
+  filter(abs_r >= 0.60) %>%
+  arrange(desc(abs_r)) %>%
+  filter(!duplicated(paste0(pmin(as.character(Var1), as.character(Var2)), 
+                            pmax(as.character(Var1), as.character(Var2)))))
+
+cat("\nRemaining predictor pairs with |r| >= 0.60:\n")
+if (nrow(high_cor_clean) == 0) {
+  cat("None! All pairwise numeric correlations are below 0.60.\n\n")
+} else {
+  print(high_cor_clean)
+  cat("\n")
+}
+```
+
+### Random forest models on uncorrelated predictors
+```{r}
+# SINGLE-STAGE RANDOM FOREST + EXACT TREESHAP + MORAN'S I
+run_pheno_rf <- function(response_var,
+                         log_transform = FALSE,
+                         predictors = edited_predictors,
+                         labels = predictor_labels,
+                         data = full_data_clean) {
+  
+  cat("\n=========================================================================\n")
+  cat(" PROCESSING RESPONSE VARIABLE:", response_var, "\n")
+  cat("=========================================================================\n")
+  
+  # A. Prepare Complete-Case Dataset (keep lat/long ONLY for post-hoc Moran's I)
+  df_model <- data %>%
+    dplyr::select(siteID, longitude, latitude, all_of(response_var), all_of(predictors)) %>%
+    na.omit()
+  
+  resp_col <- if (log_transform) paste0("log_", response_var) else response_var
+  if (log_transform) {
+    df_model[[resp_col]] <- log(df_model[[response_var]])
+    df_model[[response_var]] <- NULL
+  }
+  
+  X_full <- df_model %>% dplyr::select(all_of(predictors)) %>% as.data.frame()
+  y_vec  <- df_model[[resp_col]]
+  cat("Sample size (N):", nrow(df_model), "| Candidate predictors (p):", ncol(X_full), "\n")
+  
+  # B. Single-Stage Random Forest (ntree = 1,000, mtry = 2)
+  set.seed(42)
+  rf_model <- randomForest(
+    x           = X_full,
+    y           = y_vec,
+    ntree       = 1000,
+    mtry        = 2,
+    importance  = TRUE,
+    keep.forest = TRUE
+  )
+  
+  oob_r2 <- tail(rf_model$rsq, 1) * 100
+  cat(sprintf("OOB %% Variance Explained: %.2f%%\n", oob_r2))
+  
+  imp_df <- randomForest::importance(rf_model, type = 1) %>%
+    as.data.frame() %>%
+    tibble::rownames_to_column("Predictor") %>%
+    rename(IncMSE = `%IncMSE`) %>%
+    mutate(Predictor_Label = dplyr::recode(Predictor, !!!labels)) %>%
+    arrange(desc(IncMSE))
+  
+  # C. Exact TreeSHAP Values
+  unified_rf <- treeshap::randomForest.unify(rf_model, X_full)
+  tshap_rf   <- treeshap::treeshap(unified_rf, X_full, verbose = FALSE)
+  shp_rf     <- shapviz::shapviz(tshap_rf)
+  colnames(shp_rf$S) <- dplyr::recode(colnames(shp_rf$S), !!!labels)
+  colnames(shp_rf$X) <- dplyr::recode(colnames(shp_rf$X), !!!labels)
+  
+  # Standardized mean |SHAP| & Pearson directionality summary table
+  # Standardized mean |SHAP| & Pearson directionality summary table
+  pred_sd <- sd(rf_model$predicted)
+  shap_summary <- tibble(
+    Predictor_Label   = colnames(shp_rf$S),
+    Mean_Abs_SHAP     = colMeans(abs(shp_rf$S)),
+    Std_Mean_Abs_SHAP = colMeans(abs(shp_rf$S)) / pred_sd,
+    Pearson_r         = sapply(seq_len(ncol(shp_rf$S)), function(j) {
+      x_val <- shp_rf$X[[j]]
+      if (!is.numeric(x_val)) x_val <- as.numeric(as.factor(x_val))
+      cor(x_val, shp_rf$S[, j], use = "complete.obs")
+    })
+  ) %>%
+    mutate(
+      Direction_Class = case_when(
+        Std_Mean_Abs_SHAP < 0.03 ~ "Minimal impact",
+        Pearson_r > 0.25         ~ "Positive",
+        Pearson_r < -0.25        ~ "Negative",
+        TRUE                     ~ "Non-linear / complex"
+      )
+    ) %>%
+    arrange(desc(Std_Mean_Abs_SHAP))
+  
+  # D. Post-Hoc Moran's I on OOB Residuals (Tests Spatial Independence)
+  oob_resid  <- y_vec - rf_model$predicted
+  sub_coords <- as.matrix(df_model[, c("longitude", "latitude")])
+  sub_listw  <- spdep::nb2listw(spdep::knn2nb(spdep::knearneigh(sub_coords, k = 4)), style = "W")
+  moran_res  <- spdep::moran.mc(oob_resid, listw = sub_listw, nsim = 999)
+  
+  cat("Moran's I:", round(moran_res$statistic, 4), "| p-value:", round(moran_res$p.value, 4), "\n")
+  
+  return(list(
+    model        = rf_model,
+    oob_r2       = oob_r2,
+    importance   = imp_df,
+    shap         = shp_rf,
+    shap_summary = shap_summary,
+    moran        = moran_res
+  ))
+}
+
+# RUN ACROSS ALL 5 TARGET VARIABLES
+target_variables <- list(
+  list(var = "cv_full_doy",       log = FALSE),
+  list(var = "cv_plasticity_doy", log = FALSE),
+  list(var = "cv_effort_doy",     log = FALSE),
+  list(var = "lvr_doy",           log = FALSE),
+  list(var = "ln_synergy",        log = FALSE)
+)
+
+results <- purrr::map(target_variables, ~ run_pheno_rf(
+  response_var  = .x$var,
+  log_transform = .x$log
+))
+names(results) <- purrr::map_chr(target_variables, ~ .x$var)
+
+# Summary Comparison Table Across All 5 Models
+summary_table <- purrr::map_dfr(names(results), function(v) {
+  top_row <- results[[v]]$shap_summary %>% slice(1)
+  tibble(
+    Response        = v,
+    OOB_R2          = round(results[[v]]$oob_r2, 2),
+    Moran_I         = round(results[[v]]$moran$statistic, 3),
+    Moran_p         = round(results[[v]]$moran$p.value, 3),
+    Top_SHAP_Driver = top_row$Predictor_Label,
+    Top_Std_SHAP    = round(top_row$Std_Mean_Abs_SHAP, 3)
+  )
+})
+
+print(summary_table, width = Inf)
+```
+
+# ----------------- PHENOLOGY METRICS FIGURES -------------------------
+### Fig. S1 - Combined, Date, Duration variability in community means by site bar chart
+```{r}
+# 1. Pivot data to long format for ggplot
+plot_sd_data <- full_data %>%
+  dplyr::select(siteID, cv_full_doy, cv_plasticity_doy, cv_effort_doy) %>%
+  pivot_longer(
+    cols = c(cv_full_doy, cv_plasticity_doy, cv_effort_doy),
+    names_to = "model_type",
+    values_to = "cv_days_per_day"
+  ) %>%
+  mutate(
+    model_type = case_when(
+      model_type == "cv_full_doy"       ~ "Combined\nShift",
+      model_type == "cv_plasticity_doy" ~ "Flowering Date\nShift",
+      model_type == "cv_effort_doy"     ~ "Flowering Duration\nShift"
+    ),
+    model_type = factor(
+      model_type, 
+      levels = c("Combined\nShift", "Flowering Date\nShift", "Flowering Duration\nShift")
+    )
+  )
+
+# 2. Order siteID factor levels based on descending Full Model SD
+site_order_cv <- full_data %>%
+  arrange(desc(cv_full_doy)) %>%
+  pull(siteID)
+
+plot_sd_data <- plot_sd_data %>%
+  mutate(siteID = factor(siteID, levels = site_order_cv))
+
+# 3. Render Grouped Bar Chart with Viridis Colors & Inset Legend
+figs1 <- ggplot(plot_sd_data, aes(x = siteID, y = cv_days_per_day, fill = model_type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_viridis_d(option = "plasma", begin = 0.1, end = 0.9) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    x = "NEON Site",
+    y = "Mean Community Flowering Date Variability (SD/Season Length)"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 60, hjust = 1, vjust = 1, size = 9, color = "black"),
+    
+    # Inset legend in upper left corner (c(x, y) ranges from 0 to 1)
+    legend.position = c(0.8, 0.85),
+    legend.title = element_blank(),
+    legend.background = element_rect(fill = "white", color = "gray80", linewidth = 0.3),
+    legend.key.size = unit(0.8, "lines"),
+    legend.text = element_text(size = 9)
+  )
+
+figs1
+
+ggsave(
+  filename = "~/Desktop/NEON_phenology/figs1.png",
+  plot = figs1,
+  width = 9,
+  height = 5.5,
+  units = "in",
+  dpi = 300,        
+  bg = "white"  
+)
+```
+
+### Fig. 4A - Boxplot of combined, date, duration variability across sites (Gamma GLMM)
+```{r}
+# Fit Gamma GLMM with random site intercept and component-specific dispersion
+glmm_disp <- glmmTMB(
+  cv_days_per_day ~ model_type + (1 | siteID),
+  dispformula = ~ model_type,
+  family = Gamma(link = "log"),
+  data = plot_sd_data
+)
+
+# Pairwise post-hoc contrasts with Holm-Bonferroni adjustment
+emm_obj <- emmeans(glmm_disp, ~ model_type)
+contrasts_log  <- as.data.frame(pairs(emm_obj, adjust = "holm"))
+contrasts_resp <- as.data.frame(pairs(emm_obj, type = "response", adjust = "holm"))
+emmeans_resp   <- as.data.frame(summary(emm_obj, type = "response"))
+
+# Generate Compact Letter Display (CLD) labels cleanly
+# (Replace "\n" with spaces temporarily so multcompLetters splits "-" cleanly)
+clean_levels <- gsub("\n", " ", levels(plot_sd_data$model_type))
+p_vals <- contrasts_log$p.value
+names(p_vals) <- gsub("\n", " ", contrasts_log$contrast)
+names(p_vals) <- gsub(" - ", "-", names(p_vals))
+
+cld_letters <- multcompLetters(p_vals)$Letters
+
+# Map back to original factor levels (with "\n") in descending order of emmean
+cld_lookup <- tibble(
+  model_type = levels(plot_sd_data$model_type),
+  letter     = cld_letters[clean_levels]
+)
+
+cld_df <- plot_sd_data %>%
+  group_by(model_type) %>%
+  summarise(
+    max_val = max(cv_days_per_day, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(cld_lookup, by = "model_type") %>%
+  mutate(y_pos = max_val * 1.25)
+
+max_sd <- max(plot_sd_data$cv_days_per_day, na.rm = TRUE)
+min_sd <- min(plot_sd_data$cv_days_per_day, na.rm = TRUE)
+
+# Render Boxplot with GLMM-Derived CLD Letters
+fig4a <- ggplot(plot_sd_data, aes(x = model_type, y = cv_days_per_day, fill = model_type)) +
+  geom_boxplot(
+    alpha = 0.85,
+    outlier.size = 1.5,
+    outlier.alpha = 0.7,
+    width = 0.45,
+    show.legend = FALSE
+  ) +
+  geom_jitter(
+    width = 0.12,
+    alpha = 0.4,
+    size = 1.8,
+    show.legend = FALSE
+  ) +
+  geom_text(
+    data = cld_df,
+    aes(x = model_type, y = y_pos, label = letter),
+    inherit.aes = FALSE,
+    fontface = "bold",
+    size = 5,
+    color = "black"
+  ) +
+  scale_fill_viridis_d(option = "plasma", begin = 0.1, end = 0.9) +
+  scale_y_continuous(
+    trans = "log10",
+    limits = c(min_sd * 0.85, max_sd * 1.60),
+    expand = c(0, 0)
+  ) +
+  labs(
+    x = NULL,
+    y = "Community Mean Flowering Date Variability"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.x = element_text(face = "bold", size = 10, color = "black", lineheight = 0.95),
+    axis.text.y = element_text(color = "black"),
+    axis.title.y = element_text(face = "bold", size = 11),
+    panel.grid.major.y = element_line(color = "gray92", linewidth = 0.5)
+  )
+
+fig4a
+
+# Export boxplot
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig4a.png",
+  plot = fig4a,
+  width = 6,
+  height = 5,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Print Formatted Group Means & Pairwise Contrast Statements for Manuscript
+cat("=== GLMM ESTIMATED MARGINAL MEANS (RESPONSE SCALE) ===\n")
+for (i in seq_len(nrow(emmeans_resp))) {
+  cat(sprintf(
+    "%s: mean = %.4f (95%% CI: %.4f–%.4f)\n",
+    gsub("\n", " ", emmeans_resp$model_type[i]),
+    emmeans_resp$response[i],
+    emmeans_resp$asymp.LCL[i],
+    emmeans_resp$asymp.UCL[i]
+  ))
+}
+
+cat("\n=== GLMM PAIRWISE CONTRASTS (HOLM-ADJUSTED) ===\n")
+report_table <- contrasts_log %>%
+  mutate(
+    ratio    = contrasts_resp$ratio,
+    ratio_SE = contrasts_resp$SE,
+    contrast_clean = gsub("\n", " ", contrast),
+    p_str = if_else(p.value < 0.001, "p < 0.001", sprintf("p = %.3f", p.value)),
+    parenthetical = sprintf(
+      "(Gamma GLMM post-hoc contrast: ratio = %.2f, log-estimate = %.3f ± %.3f SE, z = %.2f, %s)",
+      ratio, estimate, SE, z.ratio, p_str
+    )
+  )
+
+for (i in seq_len(nrow(report_table))) {
+  cat(sprintf(
+    "%s:\n  %s\n\n",
+    report_table$contrast_clean[i],
+    report_table$parenthetical[i]
+  ))
+}
+
+summary(glmm_disp)
+```
+
+### Fig. 4B - Correlation plot of date and duration 
+```{r}
+# Prepare bivariate dataset with log10-transformed SD variables
+scatter_sd_data <- full_data %>%
+  dplyr::select(siteID, cv_full_doy, cv_plasticity_doy, cv_effort_doy) %>%
+  mutate(
+    log_plasticity = log10(cv_plasticity_doy),
+    log_effort     = log10(cv_effort_doy),
+    log_full       = log10(cv_full_doy)
+  )
+
+# Compute Pearson Correlation Analysis on Log-Transformed Variables
+cor_res <- cor.test(
+  scatter_sd_data$log_plasticity, 
+  scatter_sd_data$log_effort, 
+  method = "pearson"
+)
+
+r_val <- round(cor_res$estimate, 2)
+p_val <- cor_res$p.value
+p_label <- if (p_val < 0.001) "p < 0.001" else paste0("p = ", round(p_val, 3))
+stat_label <- paste0("r = ", r_val, " (log scale)\n", p_label)
+
+# Dynamic coordinate positioning for correlation annotation
+min_x_log <- min(scatter_sd_data$log_plasticity, na.rm = TRUE)
+max_y_log <- max(scatter_sd_data$log_effort, na.rm = TRUE)
+
+# Render Log-Transformed Scatterplot
+fig4b <- ggplot(
+  scatter_sd_data, 
+  aes(x = cv_plasticity_doy, y = cv_effort_doy)
+) +
+  # Linear Regression Trend Line fitted in log-log space
+  geom_smooth(
+    method = "lm", 
+    color = "gray30", 
+    fill = "gray85", 
+    linewidth = 0.8, 
+    alpha = 0.4
+  ) +
+  # Scatter points colored by Combined Shift SD (Grey -> Viridis Purple)
+  geom_point(
+    aes(color = cv_full_doy), 
+    size = 3.5, 
+    alpha = 0.90
+  ) +
+  # Continuous color gradient for Combined Shift Variation (log scale mapped)
+  scale_color_gradient(
+    low = "#B0B0B0", 
+    high = viridis::plasma(3, begin = 0.1, end = 0.9)[1], 
+    name = "Combined Shift\nVariability\n(SD/season length)",
+    trans = "log10"
+  ) +
+  # Log10 axes transformations with clean major breaks
+  scale_x_continuous(
+    trans = "log10"
+  ) +
+  scale_y_continuous(
+    trans = "log10"
+  ) +
+  labs(
+    x = "Flowering Date Shift Variability",
+    y = "Flowering Duration Shift Variability"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text = element_text(color = "black"),
+    axis.title = element_text(face = "bold", size = 11),
+    legend.position = "right",
+    legend.title = element_text(size = 9, face = "bold"),
+    legend.text = element_text(size = 9),
+    panel.grid.major = element_line(color = "gray92", linewidth = 0.5)
+  )
+
+fig4b
+
+# Export high-resolution PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig4b.png",
+  plot = fig4b,
+  width = 6,
+  height = 5,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Extract precise components from cor_res object
+r_est    <- cor_res$estimate
+df_val   <- cor_res$parameter
+p_val    <- cor_res$p.value
+ci_low   <- cor_res$conf.int[1]
+ci_high  <- cor_res$conf.int[2]
+n_sites  <- nrow(scatter_sd_data)
+
+# Format p-value string
+p_str <- if (p_val < 0.001) "p < 0.001" else sprintf("p = %.3f", p_val)
+
+# Format 95% Confidence Interval
+ci_str <- sprintf("95%% CI [%.2f, %.2f]", ci_low, ci_high)
+
+# Print concise parenthetical string to console
+cat(sprintf(
+  "Concise Parenthetical:\n(r = %.2f, df = %d, %s)\n",
+  r_est, df_val, p_str
+))
+```
+
+### Fig. S2 - Log variance ratio by site
+```{r}
+# Extract plasma colors (matching the previous plasma palette)
+plasma_colors    <- viridis::plasma(3, begin = 0.1, end = 0.9)
+color_plasticity <- plasma_colors[2] # Phenology (Plasticity - Orange)
+color_effort     <- plasma_colors[3] # Reproductive Effort (Yellow)
+
+# Set directional categories and order sites by ascending LVR directly from full_data
+lvr_data <- full_data %>%
+  mutate(
+    # LVR > 0 means Plasticity; LVR < 0 means Effort
+    driver_dominance = if_else(
+      lvr_doy > 0, 
+      "Flowering Date Shift Dominant", 
+      "Flowering Duration Shift Dominant"
+    ),
+    driver_dominance = factor(
+      driver_dominance, 
+      levels = c("Flowering Date Shift Dominant", "Flowering Duration Shift Dominant")
+    )
+  ) %>%
+  arrange(lvr_doy) %>%
+  mutate(siteID = factor(siteID, levels = siteID))
+
+# Render Diverging Bar Chart
+figs2 <- ggplot(lvr_data, aes(x = lvr_doy, y = siteID, fill = driver_dominance)) +
+  geom_col(width = 0.7) +
+  # Reference line at zero (equal contribution)
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray30", linewidth = 0.7) +
+  scale_fill_manual(values = c(
+    "Flowering Date Shift Dominant"     = color_plasticity,
+    "Flowering Duration Shift Dominant" = color_effort
+  )) +
+  labs(
+    x = expression("Log Variance Ratio " * group("[", ln * group("(", frac(Var[date], Var[duration]), ")"), "]")),
+    y = "NEON Site"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.y = element_text(size = 9, face = "bold", color = "black"),
+    axis.text.x = element_text(color = "black"),
+    
+    # Inset legend in bottom right corner (x = 0.75, y = 0.12)
+    legend.position = c(0.75, 0.12),
+    legend.title = element_blank(),
+    legend.background = element_rect(fill = "white", color = "gray80", linewidth = 0.3),
+    legend.key.size = unit(0.8, "lines"),
+    legend.text = element_text(size = 9)
+  )
+
+figs2
+
+# Save as PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/figs2.png",
+  plot = figs2,
+  width = 6,
+  height = 7.5,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Summary metrics
+median(full_data$lvr_doy, na.rm = TRUE)
+quantile(full_data$lvr_doy, probs = c(0.25, 0.75), na.rm = TRUE)
+```
+
+### Fig. S3 - Synergy index by site
+```{r}
+# Set directional categories and order sites from most antagonistic to most synergistic directly from full_data
+synergy_plot_df <- full_data %>%
+  mutate(
+    interaction_type = if_else(
+      ln_synergy > 0, 
+      "Synergy (Amplification)", 
+      "Antagonism (Buffering)"
+    ),
+    interaction_type = factor(
+      interaction_type, 
+      levels = c("Synergy (Amplification)", "Antagonism (Buffering)")
+    )
+  ) %>%
+  arrange(ln_synergy) %>%
+  mutate(siteID = factor(siteID, levels = siteID))
+
+# Extract specific mid-spectrum Plasma hues
+plasma_palette   <- viridis::plasma(10)
+color_antagonism <- plasma_palette[3] 
+color_synergy    <- plasma_palette[7] 
+
+# Diverging Plot for Synergy vs. Antagonism
+figs3 <- ggplot(synergy_plot_df, aes(x = ln_synergy, y = siteID, fill = interaction_type)) +
+  geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray30", linewidth = 0.7) +
+  scale_fill_manual(values = c(
+    "Synergy (Amplification)" = color_synergy,
+    "Antagonism (Buffering)"   = color_antagonism
+  )) +
+  labs(
+    x = expression("Synergy Index " * group("[", ln * group("(", frac(Var[combined], Var[date] + Var[duration]), ")"), "]")),
+    y = "NEON Site"
+  ) +
+  theme_classic(base_size = 11) +
+  theme(
+    axis.text.y = element_text(size = 9, face = "bold", color = "black"),
+    axis.text.x = element_text(color = "black"),
+    legend.position = c(0.75, 0.12),
+    legend.title = element_blank(),
+    legend.background = element_rect(fill = "white", color = "gray80", linewidth = 0.3),
+    legend.key.size = unit(0.8, "lines"),
+    legend.text = element_text(size = 9)
+  )
+
+figs3
+
+ggsave(
+  filename = "~/Desktop/NEON_phenology/figs3.png",
+  plot = figs3,
+  width = 6,
+  height = 7.5,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Summary Metrics
+synergy_plot_df %>%
+  summarise(
+    median_ln_s = median(ln_synergy, na.rm = TRUE),
+    iqr_ln_s    = IQR(ln_synergy, na.rm = TRUE),
+    pct_synergy = mean(ln_synergy > 0, na.rm = TRUE) * 100,
+    pct_antag   = mean(ln_synergy < 0, na.rm = TRUE) * 100
+  )
+```
+
+### Fig. 4C - Boxplot of log var ratio and synergy index
+```{r}
+# Extract statistical tests against mu = 0 directly from full_data
+test_lvr <- wilcox.test(full_data$lvr_doy, mu = 0, alternative = "two.sided")
+test_syn <- wilcox.test(full_data$ln_synergy, mu = 0, alternative = "two.sided")
+
+get_stars <- function(p) {
+  if (p <= 0.001) return("***")
+  if (p <= 0.01)  return("**")
+  if (p <= 0.05)  return("*")
+  if (p <= 0.1)  return(".")
+  return("ns")
+}
+
+# Extract exact plasma hues
+plasma_palette <- viridis::plasma(10)
+color_purple   <- viridis::plasma(1, begin = 0.34)
+color_orange   <- plasma_palette[7] # Mid-tone Orange
+
+# Reshape for plotting side-by-side
+plot_summary_data <- full_data %>%
+  dplyr::select(siteID, lvr_doy, ln_synergy) %>%
+  pivot_longer(
+    cols = c(lvr_doy, ln_synergy),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  filter(!is.na(value)) %>%
+  mutate(
+    metric = case_when(
+      metric == "lvr_doy"    ~ "LVR",
+      metric == "ln_synergy" ~ "Synergy"
+    ),
+    metric = factor(metric, levels = c("LVR", "Synergy"))
+  )
+
+# Summary table for Bars/Points + Error Bars (Median & IQR)
+summary_bars <- plot_summary_data %>%
+  group_by(metric) %>%
+  summarise(
+    median_val = median(value, na.rm = TRUE),
+    q25 = quantile(value, 0.25, na.rm = TRUE),
+    q75 = quantile(value, 0.75, na.rm = TRUE),
+    max_val = max(value, na.rm = TRUE)
+  ) %>%
+  mutate(
+    p_val = c(test_lvr$p.value, test_syn$p.value),
+    label = sapply(p_val, get_stars),
+    label_y = c(
+      max(q75[1] * 1.35, max_val[1] * 1.15),
+      max(q75[2] * 1.35, max_val[2] * 1.15)
+    )
+  )
+
+# Define mathematical expressions with line breaks using plotmath atop()
+axis_labels <- c(
+  "LVR" = parse(text = "atop('Log Variance Ratio', group('[', ln * group('(', frac(Var[date], Var[duration]), ')'), ']'))"),
+  "Synergy" = parse(text = "atop('Synergy Index', group('[', ln * group('(', frac(Var[combined], Var[date] + Var[duration]), ')'), ']'))")
+)
+
+# Render Bar Plot
+fig4c <- ggplot() +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40", linewidth = 0.8) +
+  
+  # Summary Bars (Median)
+  geom_col(
+    data = summary_bars,
+    aes(x = metric, y = median_val, fill = metric),
+    width = 0.45,
+    alpha = 0.85,
+    color = "black",
+    linewidth = 0.5,
+    show.legend = FALSE
+  ) +
+  
+  # Error bars (IQR)
+  geom_errorbar(
+    data = summary_bars,
+    aes(x = metric, ymin = q25, ymax = q75),
+    width = 0.15,
+    linewidth = 0.8,
+    color = "black"
+  ) +
+  
+  # Data Points Jitter
+  geom_jitter(
+    data = plot_summary_data,
+    aes(x = metric, y = value, color = metric),
+    width = 0.12,
+    alpha = 0.4,
+    size = 1.8,
+    show.legend = FALSE
+  ) +
+  
+  # Significance Annotations above zero
+  geom_text(
+    data = summary_bars,
+    aes(x = metric, y = label_y, label = label),
+    size = 5,
+    fontface = "bold"
+  ) +
+  
+  # Orange for LVR (plasma[7]), Light Purple for Synergy (plasma[3])
+  scale_fill_manual(values = c("LVR" = color_orange, "Synergy" = color_purple)) +
+  scale_color_manual(values = c("LVR" = color_orange, "Synergy" = color_purple)) +
+  
+  # Format x-axis with exact math formulas
+  scale_x_discrete(labels = axis_labels) +
+  
+  labs(
+    x = NULL,
+    y = "Log Metric Value"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.x = element_text(face = "bold", size = 10, color = "black"),
+    axis.text.y = element_text(color = "black"),
+    axis.title.y = element_text(face = "bold", size = 11),
+    panel.grid.major.y = element_line(color = "gray92", linewidth = 0.5)
+  )
+
+fig4c
+
+# Export boxplot
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig4c.png",
+  plot = fig4c,
+  width = 4,
+  height = 6,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+
+# Helper function to format one-sample Wilcoxon signed-rank test results
+format_wilcox_1samp <- function(x, test_obj, metric_name) {
+  valid_x <- x[!is.na(x)]
+  n_val   <- length(valid_x)
+  med_val <- median(valid_x)
+  q25_val <- quantile(valid_x, 0.25)
+  q75_val <- quantile(valid_x, 0.75)
+  v_stat  <- test_obj$statistic
+  p_val   <- test_obj$p.value
+  
+  p_str <- if (p_val < 0.001) "p < 0.001" else sprintf("p = %.3f", p_val)
+  
+  cat(sprintf("=== %s ===\n", metric_name))
+  cat(sprintf(
+    "Comprehensive:\n(median = %.2f, IQR = %.2f to %.2f; one-sample Wilcoxon signed-rank test: V = %g, n = %d, %s)\n\n",
+    med_val, q25_val, q75_val, v_stat, n_val, p_str
+  ))
+  cat(sprintf(
+    "Concise:\n(median = %.2f; Wilcoxon V = %g, %s)\n\n",
+    med_val, v_stat, p_str
+  ))
+}
+
+# Print formatted results for both metrics
+format_wilcox_1samp(full_data$lvr_doy, test_lvr, "Log Variance Ratio (LVR)")
+format_wilcox_1samp(full_data$ln_synergy, test_syn, "Synergy Index")
+```
+
+### Fig. 4A, B, C - compose in one plot with vertical alignment
+```{r}
+# adjust legend spacing in Fig 2B
+fig4b_fixed <- fig4b +
+  theme(
+    axis.title.x = element_text(
+      face   = "bold",
+      size   = 11,
+      margin = ggplot2::margin(t = -18, b = 4) # Adjust -18 (e.g., -12 to -25) until it sits right under the ticks
+    )
+  )
+
+# vertical version
+fig4 <- (fig4a / fig4b_fixed / fig4c) +
+  plot_layout(heights = c(1, 1, 1)) +
+  plot_annotation(tag_levels = "A") &
+  theme(
+    plot.tag = element_text(face = "bold", size = 14, color = "black")
+  )
+
+print(fig4)
+
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig4_vertical.png",
+  plot = fig4,
+  width = 6.5,
+  height = 12,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+```
+
+# ----------------- RANDOM FOREST FIGURES -------------------------
+# Fig. 5 - Percent variance explained for each model
+```{r}
+# EXTRACT SINGLE-STAGE OOB R² FOR EACH RESPONSE MODEL
+cv_target_vars <- c("cv_plasticity_doy", "lvr_doy", "cv_full_doy", "cv_effort_doy", "ln_synergy")
+
+r2_summary <- purrr::map_dfr(cv_target_vars, function(v) {
+  r2_val <- results[[v]]$oob_r2
+  tibble::tibble(
+    Response_Variable = v,
+    Var_Explained     = r2_val,
+    Bar_Sign          = ifelse(r2_val < 0, "Negative", "Positive")
+  )
+})
+
+# DEFINE PLOTMATH EXPRESSIONS FOR Y-AXIS LABELS
+model_axis_labels <- c(
+  "cv_plasticity_doy" = parse(text = "'Mean Flowering\nDate Model'"),
+  "cv_effort_doy"     = parse(text = "'Mean Flowering\nDuration Model'"),
+  "cv_full_doy"       = parse(text = "'Combined\nVariability Model'"),
+  "lvr_doy"           = parse(text = "atop('Log Variance\nRatio Model', group('[', ln * group('(', frac(Var[date], Var[duration]), ')'), ']'))"),
+  "ln_synergy"        = parse(text = "atop('Synergy Index Model', group('[', ln * group('(', frac(Var[combined], Var[date] + Var[duration]), ')'), ']'))")
+)
+
+# Determine global minimum and maximum for axis scaling (with padding for labels)
+min_val <- min(0, min(r2_summary$Var_Explained)) - 10
+max_val <- max(r2_summary$Var_Explained) + 12
+
+# Give extra padding on the negative side so -20.6% sits cleanly inside the plot area
+y_span <- max_val - min_val
+
+fig5 <- ggplot(
+  r2_summary,
+  aes(
+    x    = reorder(Response_Variable, Var_Explained),
+    y    = Var_Explained,
+    fill = Bar_Sign
+  )
+) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray30", linewidth = 0.8) +
+  geom_col(
+    width     = 0.58,
+    color     = "gray20",
+    linewidth = 0.25
+  ) +
+  scale_fill_manual(
+    values = c("Positive" = "gray35", "Negative" = "firebrick2"),
+    guide  = "none"
+  ) +
+  geom_text(
+    aes(
+      label = sprintf("%.1f%%", Var_Explained),
+      hjust = ifelse(Var_Explained < 0, 1.15, -0.15)
+    ),
+    size     = 3.6,
+    fontface = "bold"
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    limits = c(min_val - 0.14 * y_span, max_val + 0.08 * y_span),
+    expand = c(0, 0)
+  ) +
+  scale_x_discrete(labels = model_axis_labels) +
+  labs(
+    x = NULL,
+    y = expression(bold("% Variance Explained (OOB " * R^2 * ")"))
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.y  = element_text(face = "bold", color = "black", size = 10),
+    axis.text.x  = element_text(color = "black"),
+    axis.title.x = element_text(face = "bold")
+  )
+
+print(fig5)
+
+# Save as PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig5.png",
+  plot     = fig5,
+  width    = 5,
+  height   = 4,
+  units    = "in",
+  dpi      = 300,
+  bg       = "white"
+)
+```
+
+# Table S1 - Moran's I comparison across five models
+```{r}
+# 1. BUILD MORAN'S I SUMMARY DATAFRAME (ORDERED BY OOB R2)
+cv_target_vars <- c("cv_plasticity_doy", "cv_full_doy", "lvr_doy", "cv_effort_doy", "ln_synergy")
+
+moran_summary <- purrr::map_dfr(cv_target_vars, function(v) {
+  m_obj <- results[[v]]$moran
+  
+  tibble::tibble(
+    Response_Variable = v,
+    Moran_I           = as.numeric(m_obj$statistic),
+    p_value           = as.numeric(m_obj$p.value)
+  )
+}) %>%
+  mutate(
+    Display_Label = case_when(
+      Response_Variable == "cv_plasticity_doy" ~ "Mean Flowering Date Model",
+      Response_Variable == "cv_full_doy"       ~ "Combined Variability Model",
+      Response_Variable == "lvr_doy"           ~ "Log Variance Ratio Model",
+      Response_Variable == "cv_effort_doy"     ~ "Mean Flowering Duration Model",
+      Response_Variable == "ln_synergy"        ~ "Synergy Index Model",
+      TRUE ~ Response_Variable
+    ),
+    SAC_Status = ifelse(p_value < 0.05, "Present", "Absent")
+  )
+
+# 2. FORMAT TABLE DATA
+table_data <- moran_summary %>%
+  transmute(
+    `Model Response Variable` = Display_Label,
+    `Moran's I`               = sprintf("%.4f", Moran_I),
+    `p-value`                 = sprintf("%.3f", p_value),
+    `Spatial Autocorrelation` = SAC_Status
+  )
+
+print(table_data)
+
+if (nrow(table_data) > 0) {
+  
+  # 3. DEFINE COMPACT TABLE THEME
+  table_theme <- gridExtra::ttheme_default(
+    core = list(
+      fg_params = list(fontsize = 9, col = "black"),
+      bg_params = list(fill = c("grey96", "white"), col = "grey85", lwd = 0.5)
+    ),
+    colhead = list(
+      fg_params = list(fontsize = 9.5, fontface = "bold", col = "black"),
+      bg_params = list(fill = "grey85", col = "grey70", lwd = 0.8)
+    )
+  )
+  
+  # 4. RENDER AND DRAW ISOLATED TABLE GROB
+  p_moran_table <- gridExtra::tableGrob(table_data, rows = NULL, theme = table_theme)
+  
+  grid::grid.newpage()
+  grid::grid.draw(p_moran_table)
+  
+  # 5. SAVE TABLE AS PNG
+  ggplot2::ggsave(
+    filename = "~/Desktop/NEON_phenology/tables1.png",
+    plot     = p_moran_table,
+    width    = 7.2,
+    height   = 2.3,
+    units    = "in",
+    dpi      = 300,
+    bg       = "white"
+  )
+} else {
+  stop("table_data has 0 rows. Please check that 'results' is non-empty and matched.")
+}
+```
+
+# Fig. 6 and Fig. S4 - unified variable importance matricies for all RF models, both edited and complete
+```{r}
+cv_target_vars <- c("cv_plasticity_doy", "cv_full_doy", "lvr_doy", "cv_effort_doy", "ln_synergy")
+
+x_axis_levels <- c(
+  "Mean\nFlowering\nDate",
+  "Combined\nVariability",
+  "Log Variance\nRatio",
+  "Mean\nFlowering\nDuration",
+  "Synergy\nIndex"
+)
+
+# Calculating Variance-Weighted TreeSHAP as (mean(|SHAP|) / SD(y)) * max(0, OOB_R2)
+
+# EXTRACT RESPONSE-SCALED & OOB-R2-WEIGHTED TREESHAP
+extract_shap_summary <- function(res_obj, var_name) {
+  shp         <- res_obj$shap
+  shap_mat    <- shapviz::get_shap_values(shp)
+  feature_mat <- shp$X
+  
+  # Native response SD (y) and OOB R2 proportion [0, 1]
+  y_sd        <- sd(res_obj$model$y, na.rm = TRUE)
+  oob_r2_prop <- max(0, res_obj$oob_r2 / 100)
+  
+  purrr::map_dfr(colnames(shap_mat), function(pred) {
+    s_vals     <- shap_mat[, pred]
+    f_vals_raw <- feature_mat[, pred]
+    
+    mean_abs_shap <- mean(abs(s_vals))
+    raw_resp_shap <- mean_abs_shap / y_sd          # Native response-SD units
+    weighted_shap <- raw_resp_shap * oob_r2_prop   # Weighted by explained variance
+    
+    f_vals_num <- if (is.numeric(f_vals_raw)) {
+      f_vals_raw
+    } else if (is.factor(f_vals_raw)) {
+      as.numeric(f_vals_raw)
+    } else if (is.character(f_vals_raw)) {
+      as.numeric(as.factor(f_vals_raw))
+    } else {
+      suppressWarnings(as.numeric(f_vals_raw))
+    }
+    
+    corr_val <- if (all(is.na(f_vals_num)) || sd(f_vals_num, na.rm = TRUE) == 0) {
+      NA_real_
+    } else {
+      cor(f_vals_num, s_vals, use = "complete.obs")
+    }
+    
+    # Threshold on weighted_shap (e.g., >= 0.005) naturally scales with model R2
+    direction <- case_when(
+      weighted_shap < 0.005 ~ "Minimal Impact",
+      is.na(corr_val)       ~ "Non-linear / Complex",
+      corr_val > 0.25       ~ "Positive (+)",
+      corr_val < -0.25      ~ "Negative (-)",
+      TRUE                  ~ "Non-linear / Complex"
+    )
+    
+    tibble(
+      Response_Variable = var_name,
+      OOB_R2            = res_obj$oob_r2,
+      Predictor         = pred,
+      MeanAbsSHAP       = mean_abs_shap,
+      RespScaledSHAP    = raw_resp_shap,
+      WeightedSHAP      = weighted_shap,
+      Direction         = direction,
+      Correlation       = corr_val
+    )
+  })
+}
+
+shap_all_df <- purrr::map_dfr(cv_target_vars, function(v) {
+  extract_shap_summary(results[[v]], v)
+}) %>%
+  mutate(
+    Display_Response = case_when(
+      Response_Variable == "cv_plasticity_doy" ~ "Mean\nFlowering\nDate",
+      Response_Variable == "cv_full_doy"       ~ "Combined\nVariability",
+      Response_Variable == "lvr_doy"           ~ "Log Variance\nRatio",
+      Response_Variable == "cv_effort_doy"     ~ "Mean\nFlowering\nDuration",
+      Response_Variable == "ln_synergy"        ~ "Synergy\nIndex",
+      TRUE ~ Response_Variable
+    ),
+    Display_Response = factor(Display_Response, levels = x_axis_levels)
+  )
+
+# Inspect how many predictors pass >= 0.005 per model:
+print(
+  shap_all_df %>%
+    group_by(Response_Variable, OOB_R2) %>%
+    summarize(N_Active = sum(WeightedSHAP >= 0.005), .groups = "drop") %>%
+    arrange(desc(OOB_R2))
+)
+
+# Rank predictors by total variance-weighted SHAP across all models
+pred_order <- shap_all_df %>%
+  group_by(Predictor) %>%
+  summarize(Total_WeightedSHAP = sum(WeightedSHAP, na.rm = TRUE), .groups = "drop") %>%
+  arrange(Total_WeightedSHAP) %>%
+  pull(Predictor)
+
+shap_all_df <- shap_all_df %>%
+  mutate(Predictor = factor(Predictor, levels = pred_order))
+
+# Shared Right-Hand Side Directional Symbol Legend
+build_rhs_legend <- function(colorbar_grob) {
+  rhs_symbol_legend <- ggplot() +
+    annotate("text", x = 0, y = 0.95, label = "Directional\nEffect", fontface = "bold", size = 3.6, hjust = 0) +
+    annotate("text", x = 0.00, y = 0.72, label = "+", fontface = "bold", size = 6, hjust = 0) +
+    annotate("text", x = 0.25, y = 0.72, label = "Increases\nResponse", size = 3.1, hjust = 0, lineheight = 0.85) +
+    annotate("text", x = 0.00, y = 0.46, label = "—", fontface = "bold", size = 5.5, hjust = 0) +
+    annotate("text", x = 0.25, y = 0.46, label = "Decreases\nResponse", size = 3.1, hjust = 0, lineheight = 0.85) +
+    annotate("text", x = 0.00, y = 0.20, label = "~", fontface = "bold", size = 6, hjust = 0) +
+    annotate("text", x = 0.25, y = 0.20, label = "Non-linear /\nComplex", size = 3.1, hjust = 0, lineheight = 0.85) +
+    xlim(0, 1) + ylim(0, 1) +
+    theme_void()
+  
+  wrap_plots(colorbar_grob, rhs_symbol_legend, ncol = 1, heights = c(1, 1.1))
+}
+
+# VERSION A (MAIN TEXT): SUBSTANTIVE PREDICTORS ONLY (WeightedSHAP >= 0.005)
+active_cutoff <- 0.005
+
+df_main <- shap_all_df %>%
+  mutate(
+    Is_Active = WeightedSHAP >= active_cutoff,
+    Fill_Val  = ifelse(Is_Active, WeightedSHAP, NA_real_),
+    Symbol    = case_when(
+      !Is_Active                          ~ "",
+      Direction == "Positive (+)"         ~ "+",
+      Direction == "Negative (-)"         ~ "—",
+      Direction == "Non-linear / Complex" ~ "~",
+      TRUE                                ~ ""
+    )
+  )
+
+mid_main <- median(df_main$Fill_Val, na.rm = TRUE)
+
+p_main_base <- ggplot(df_main, aes(x = Display_Response, y = Predictor)) +
+  geom_tile(aes(fill = Fill_Val), color = "white", linewidth = 0.8) +
+  geom_text(
+    aes(
+      label = Symbol,
+      color = ifelse(Fill_Val > mid_main, "white", "black")
+    ),
+    size     = 5.5,
+    fontface = "bold",
+    na.rm    = TRUE
+  ) +
+  scale_color_identity() +
+  scale_fill_viridis_c(
+    option    = "mako",
+    direction = -1,
+    na.value  = "grey94",
+    name      = "Variance-Weighted\nImportance\n(|SHAP|/SD × R²)"
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x     = element_text(face = "bold", color = "black", size = 9.5),
+    axis.text.y     = element_text(face = "bold", color = "black", size = 9.5),
+    panel.grid      = element_blank(),
+    legend.position = "right",
+    legend.title    = element_text(face = "bold", size = 9.5)
+  )
+
+fig6 <- (p_main_base + theme(legend.position = "none")) +
+  build_rhs_legend(cowplot::get_legend(p_main_base)) +
+  plot_layout(widths = c(5.2, 1.15))
+
+print(fig6)
+
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig6.png",
+  plot     = fig6,
+  width    = 9.2,
+  height   = 6.4,
+  units    = "in",
+  dpi      = 300,
+  bg       = "white"
+)
+
+# VERSION B (SUPPLEMENT): ALL 15 PREDICTORS, no cutoff
+df_supp <- shap_all_df %>%
+  mutate(
+    Symbol = case_when(
+      WeightedSHAP < active_cutoff        ~ "",
+      Direction == "Positive (+)"         ~ "+",
+      Direction == "Negative (-)"         ~ "—",
+      Direction == "Non-linear / Complex" ~ "~",
+      TRUE                                ~ ""
+    ),
+    Cell_Label = ifelse(
+      Symbol == "",
+      sprintf("%.3f", WeightedSHAP),
+      sprintf("%s\n(%.3f)", Symbol, WeightedSHAP)
+    )
+  )
+
+mid_supp <- median(df_supp$WeightedSHAP[df_supp$WeightedSHAP > 0], na.rm = TRUE)
+
+p_supp_base <- ggplot(df_supp, aes(x = Display_Response, y = Predictor)) +
+  geom_tile(aes(fill = WeightedSHAP), color = "white", linewidth = 0.8) +
+  geom_text(
+    aes(
+      label = Cell_Label,
+      color = ifelse(WeightedSHAP > mid_supp, "white", "black")
+    ),
+    size       = 2.9,
+    fontface   = "bold",
+    lineheight = 0.85
+  ) +
+  scale_color_identity() +
+  scale_fill_viridis_c(
+    option    = "mako",
+    direction = -1,
+    name      = "Variance-Weighted\nImportance\n(|SHAP|/SD × R²)"
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x     = element_text(face = "bold", color = "black", size = 9.5),
+    axis.text.y     = element_text(face = "bold", color = "black", size = 9.5),
+    panel.grid      = element_blank(),
+    legend.position = "right",
+    legend.title    = element_text(face = "bold", size = 9.5)
+  )
+
+figs4 <- (p_supp_base + theme(legend.position = "none")) +
+  build_rhs_legend(cowplot::get_legend(p_supp_base)) +
+  plot_layout(widths = c(5.2, 1.15))
+
+print(figs4)
+
+ggsave(
+  filename = "~/Desktop/NEON_phenology/figs4.png",
+  plot     = figs4,
+  width    = 9.4,
+  height   = 6.8,
+  units    = "in",
+  dpi      = 300,
+  bg       = "white"
+)
+```
+
+# Fig. 3 - Map of combined phenological variability, with AK/HI/PR Insets
+```{r}
+# GENTLE / MINIMAL SITE DODGING ENGINE
+separate_minimal_sites <- function(df, min_lon_dist = 0.8, min_lat_dist = 0.6) {
+  df <- df %>% mutate(dodged_x = longitude, dodged_y = latitude)
+  n <- nrow(df)
+  if (n < 2) return(df)
+  
+  for (iter in 1:5) {
+    for (i in 1:n) {
+      for (j in 1:n) {
+        if (i != j) {
+          dx <- df$dodged_x[i] - df$dodged_x[j]
+          dy <- df$dodged_y[i] - df$dodged_y[j]
+          dist_x <- abs(dx)
+          dist_y <- abs(dy)
+          
+          if (dist_x < min_lon_dist && dist_y < min_lat_dist) {
+            shift_x <- (min_lon_dist - dist_x) / 2 * ifelse(dx >= 0, 1, -1)
+            shift_y <- (min_lat_dist - dist_y) / 2 * ifelse(dy >= 0, 1, -1)
+            
+            if (shift_x == 0 && shift_y == 0) {
+              shift_x <- min_lon_dist / 2
+              shift_y <- min_lat_dist / 2
+            }
+            
+            df$dodged_x[i] <- df$dodged_x[i] + shift_x
+            df$dodged_y[i] <- df$dodged_y[i] + shift_y
+            df$dodged_x[j] <- df$dodged_x[j] - shift_x
+            df$dodged_y[j] <- df$dodged_y[j] - shift_y
+          }
+        }
+      }
+    }
+  }
+  return(df)
+}
+
+# PREPARE DATASET & SHARED COLOR LIMITS
+site_cv_summary <- full_data_clean %>%
+  dplyr::select(siteID, longitude, latitude, cv_full_doy) %>%
+  filter(!is.na(cv_full_doy), cv_full_doy > 0)
+
+site_map_data <- separate_minimal_sites(site_cv_summary)
+
+# Lock global fill range so AK, HI, PR, and Lower 48 share the exact same color scale
+fill_limits <- range(site_map_data$cv_full_doy, na.rm = TRUE)
+
+# Extract US-only geometries (no Canada, Mexico, or Caribbean neighbors)
+us_states <- map_data("state")
+usa_only  <- map_data("world") %>% filter(region == "USA")
+pr_only   <- map_data("world") %>% filter(region == "Puerto Rico")
+
+# HELPER FUNCTION FOR CONSISTENT MAP PANELS
+build_neon_panel <- function(data_sub, base_poly, xlim, ylim,
+                             point_size = 3.4, label_size = 2.4,
+                             is_inset = FALSE, inset_title = NULL) {
+  p <- ggplot() +
+    geom_polygon(
+      data = base_poly,
+      aes(x = long, y = lat, group = group),
+      fill = "white", color = "gray65", linewidth = 0.3
+    ) +
+    geom_segment(
+      data = data_sub,
+      aes(x = longitude, y = latitude, xend = dodged_x, yend = dodged_y),
+      color = "gray40", linewidth = 0.4
+    ) +
+    geom_point(
+      data = data_sub,
+      aes(x = dodged_x, y = dodged_y, fill = cv_full_doy),
+      shape = 21, size = point_size, color = "black", stroke = 0.6, alpha = 0.92
+    ) +
+    geom_text_repel(
+      data = data_sub,
+      aes(x = dodged_x, y = dodged_y, label = siteID),
+      size = label_size,
+      fontface = "bold",
+      color = "black",
+      max.overlaps = 40,
+      point.padding = 0.2,
+      box.padding = 0.25,
+      min.segment.length = 0,
+      segment.color = "gray45",
+      segment.size = 0.3,
+      seed = 42
+    ) +
+    scale_fill_viridis_c(
+      option = "plasma",
+      direction = -1,
+      limits = fill_limits,
+      name = "Combined\nRelative\nVariability",
+      labels = scales::number_format(accuracy = 0.01),
+      guide = guide_colorbar(
+        title.position = "top",
+        title.hjust = 0,
+        barwidth = unit(0.8, "lines"),
+        barheight = unit(5.5, "lines"),
+        frame.colour = "black",
+        ticks.colour = "black",
+        ticks.linewidth = 0.5
+      )
+    ) +
+    coord_sf(
+      xlim = xlim,
+      ylim = ylim,
+      crs = sf::st_crs(4326),
+      default_crs = sf::st_crs(4326),
+      expand = FALSE,
+      clip = "on"
+    ) +
+    theme_void(base_size = 10) +
+    theme(
+      plot.background  = element_rect(fill = "white", color = NA),
+      panel.background = element_rect(
+        fill = "white",
+        color = if (is_inset) "black" else NA,
+        linewidth = if (is_inset) 0.7 else 0
+      ),
+      plot.margin      = ggplot2::margin(2, 2, 2, 2, unit = "pt")
+    )
+  
+  if (is_inset) {
+    p <- p +
+      annotate(
+        "text",
+        x = xlim[1] + 0.04 * diff(xlim),
+        y = ylim[2] - 0.06 * diff(ylim),
+        label = inset_title,
+        hjust = 0, vjust = 1,
+        size = 2.6, fontface = "bold",
+        color = "black"
+      ) +
+      theme(legend.position = "none")
+  } else {
+    p <- p +
+      theme(
+        legend.position   = c(0.92, 0.25),
+        legend.background = element_blank(),
+        legend.margin     = ggplot2::margin(4, 4, 4, 4, unit = "pt"),
+        legend.title      = element_text(size = 7.5, face = "bold", color = "black", lineheight = 1.1),
+        legend.text       = element_text(size = 7.0, color = "black")
+      )
+  }
+  return(p)
+}
+
+# SUBSET DATA PER REGION
+main_data <- site_map_data %>% filter(longitude >= -126, longitude <= -66, latitude >= 24, latitude <= 50)
+ak_data   <- site_map_data %>% filter(longitude < -130, latitude > 50)
+hi_data   <- site_map_data %>% filter(longitude < -150, latitude < 25)
+pr_data   <- site_map_data %>% filter(longitude > -68, latitude < 20)
+
+# Tighter dodging inside Puerto Rico inset so GUAN & LAJA separate cleanly
+pr_data <- separate_minimal_sites(pr_data, min_lon_dist = 0.18, min_lat_dist = 0.12)
+
+# BUILD MAIN PANEL + THREE STACKED LEFT INSETS
+p_main <- build_neon_panel(
+  main_data,
+  base_poly = us_states,
+  xlim = c(-125.5, -66.5),
+  ylim = c(24.2, 49.8),
+  point_size = 3.4,
+  label_size = 2.4,
+  is_inset = FALSE
+)
+
+p_ak <- build_neon_panel(
+  ak_data,
+  base_poly = usa_only,
+  xlim = c(-169, -131),
+  ylim = c(53.5, 72.5),
+  point_size = 3.0,
+  label_size = 2.2,
+  is_inset = TRUE,
+  inset_title = "Alaska"
+)
+
+p_hi <- build_neon_panel(
+  hi_data,
+  base_poly = usa_only,
+  xlim = c(-161, -154),
+  ylim = c(18.5, 22.8),
+  point_size = 3.0,
+  label_size = 2.2,
+  is_inset = TRUE,
+  inset_title = "Hawaii"
+)
+
+p_pr <- build_neon_panel(
+  pr_data,
+  base_poly = pr_only,
+  xlim = c(-67.5, -65.1),
+  ylim = c(17.7, 18.7),
+  point_size = 3.0,
+  label_size = 2.2,
+  is_inset = TRUE,
+  inset_title = "Puerto Rico"
+)
+
+# COMPOSE FINAL MAP: LEFT COLUMN FOR INSETS, RIGHT AREA FOR LOWER 48
+fig3 <- ggdraw() +
+  draw_plot(p_main, x = 0.23,  y = 0.02, width = 0.76, height = 0.96) +
+  draw_plot(p_ak,   x = 0.015, y = 0.56, width = 0.21, height = 0.33) +
+  draw_plot(p_hi,   x = 0.015, y = 0.30, width = 0.21, height = 0.21) +
+  draw_plot(p_pr,   x = 0.015, y = 0.10, width = 0.21, height = 0.15)
+
+print(fig3)
+
+# EXPORT HIGH-RESOLUTION PNG
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig3.png",
+  plot = fig3,
+  width = 8.5,
+  height = 5.0,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+```
+
+# ------------ NOT INCLUDED IN MANUSCRIPT OR SUPPLEMENT ------------------
+Note, these will not run without first running the first half of the script that generates species-specific results. 
+
+We largely did not include any species-specific or site-species specific results in the manuscript or supplement. A few of those analyses are included below
+
+# Fig. 0 - Relationship between mean flowering date shift and mean flowering duration shift
+```{r, eval=FALSE}
+# Prepare species-year displacement data
+df_species_analysis <- df_species_year %>%
+  mutate(
+    doy_displacement_signed = mean_doy - mean_doy_baseline,
+    doy_displacement_abs    = abs(doy_displacement_signed),
+    log_auc                 = log(auc + 1)
+  )
+
+# ML Model Selection (Null vs. Absolute, Directional, and Quadratic Shifts)
+fit_null   <- lmer(log_auc ~ 1 + (1 | siteID) + (1 | siteID:taxonID), data = df_species_analysis, REML = FALSE)
+fit_abs_ml <- lmer(log_auc ~ doy_displacement_abs + (1 | siteID) + (1 | siteID:taxonID), data = df_species_analysis, REML = FALSE)
+fit_sig_ml <- lmer(log_auc ~ doy_displacement_signed + (1 | siteID) + (1 | siteID:taxonID), data = df_species_analysis, REML = FALSE)
+fit_qud_ml <- lmer(log_auc ~ poly(doy_displacement_signed, 2) + (1 | siteID) + (1 | siteID:taxonID), data = df_species_analysis, REML = FALSE)
+
+anova(fit_null, fit_abs_ml, fit_sig_ml, fit_qud_ml)
+
+# REML Fit for Directional Plot (fig5)
+fit_signed <- lmer(
+  log_auc ~ doy_displacement_signed + (1 | siteID) + (1 | siteID:taxonID),
+  data = df_species_analysis
+)
+summary(fit_signed)
+
+# Extract marginal predictions from fit_signed
+preds_signed <- predict_response(fit_signed, terms = "doy_displacement_signed [all]")
+
+# Render & Save fig5
+plasma_palette <- viridis::plasma(10)
+color_purple   <- plasma_palette[3]
+color_orange   <- plasma_palette[7]
+
+fig0 <- ggplot() +
+  geom_point(
+    data = df_species_analysis,
+    aes(x = doy_displacement_signed, y = log_auc),
+    alpha = 0.2,
+    color = color_purple
+  ) +
+  geom_ribbon(
+    data = preds_signed,
+    aes(x = x, ymin = conf.low, ymax = conf.high),
+    fill = color_orange,
+    alpha = 0.25
+  ) +
+  geom_line(
+    data = preds_signed,
+    aes(x = x, y = predicted),
+    color = color_orange,
+    linewidth = 1.2
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray40", linewidth = 0.7) +
+  labs(
+    x = "Mean Flowering Date Shift (Days from Baseline)",
+    y = "Log(Mean Flowering Duration)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.text = element_text(color = "black")
+  )
+
+# Panel A: Full range of phenological shifts
+fig0_a <- fig5 +
+  labs(x = NULL, y = "Log(Mean Flowering Duration)")
+
+# Panel B: Zoomed to ±30 days from baseline (drop duplicate y-axis title)
+fig0_b <- fig5 +
+  coord_cartesian(xlim = c(-30, 30)) +
+  labs(x = NULL, y = NULL)
+
+# Combine side-by-side with A / B tags and a shared x-axis label
+fig0_combined <- (fig0_a | fig0_b) +
+  plot_annotation(
+    tag_levels = "A",
+    caption    = "Mean Flowering Date Shift (Days from Baseline)",
+    theme      = theme(
+      plot.caption = element_text(hjust = 0.5, size = 12, color = "black", margin = ggplot2::margin(t = 6))
+    )
+  ) &
+  theme(
+    plot.tag = element_text(face = "bold", size = 14)
+  )
+
+fig0_combined
+
+# Save wider two-panel figure (width = 10 in keeps each panel ~5 in wide)
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig0_notincluded.png",
+  plot     = fig0_combined,
+  width    = 10,
+  height   = 4.8,
+  units    = "in",
+  dpi      = 300,
+  bg       = "white"
+)
+```
+
+# Fig. 00 - Leave one out approach to testing individual species synergy contributions
+```{r, eval=FALSE}
+# Helper: Compute circular weighted mean DOY for a set of DOYs and weights
+calc_circular_mean <- function(doys, weights) {
+  valid <- !is.na(doys) & !is.na(weights) & weights > 0
+  if (!any(valid)) return(NA_real_)
+  
+  rad <- (doys[valid] * 2 * pi) / 365
+  w   <- weights[valid]
+  
+  x_bar <- sum(cos(rad) * w) / sum(w)
+  y_bar <- sum(sin(rad) * w) / sum(w)
+  
+  ((atan2(y_bar, x_bar) * 365) / (2 * pi)) %% 365
+}
+
+# Core Function: Compute Multi-Year Synergy (ln S) for a given species subset
+compute_site_synergy <- function(df_site) {
+  # 1. Species baselines (multi-year averages)
+  baselines <- df_site %>%
+    group_by(taxonID) %>%
+    summarise(
+      baseline_doy = calc_circular_mean(mean_doy, rep(1, n())),
+      baseline_auc = mean(auc, na.rm = TRUE),
+      .groups = "drop"
+    )
+  
+  # 2. Join baselines back to calculate annual community model means
+  annual_models <- df_site %>%
+    left_join(baselines, by = "taxonID") %>%
+    mutate(doy_filled = if_else(is.na(mean_doy), baseline_doy, mean_doy)) %>%
+    group_by(year) %>%
+    summarise(
+      # Plasticity Model: Observed DOY, Baseline AUC
+      comm_doy_plasticity = calc_circular_mean(doy_filled, baseline_auc),
+      # Effort Model: Baseline DOY, Observed AUC
+      comm_doy_effort     = calc_circular_mean(baseline_doy, auc),
+      # Full Model: Observed DOY, Observed AUC
+      comm_doy_full       = calc_circular_mean(doy_filled, auc),
+      .groups = "drop"
+    )
+  
+  # 3. Calculate inter-annual variances across site years
+  var_p <- var(annual_models$comm_doy_plasticity, na.rm = TRUE)
+  var_e <- var(annual_models$comm_doy_effort, na.rm = TRUE)
+  var_f <- var(annual_models$comm_doy_full, na.rm = TRUE)
+  
+  # 4. Multi-year Log Variance Ratio (ln S)
+  log(var_f / (var_p + var_e))
+}
+
+jackknife_all_sites <- df_species_year %>%
+  filter(!is.na(auc)) %>%
+  group_by(siteID) %>%
+  group_modify(~ {
+    site_df <- .x
+    taxa <- unique(site_df$taxonID)
+    
+    if (length(taxa) < 3) return(tibble()) # Need at least 3 species for variances
+    
+    full_S <- compute_site_synergy(site_df)
+    
+    map_df(taxa, function(sp) {
+      reduced_S <- compute_site_synergy(site_df %>% filter(taxonID != sp))
+      tibble(
+        taxonID      = sp,
+        ln_S_full    = full_S,
+        ln_S_reduced = reduced_S,
+        delta_ln_S   = full_S - reduced_S
+      )
+    })
+  }) %>%
+  ungroup()
+
+# Filter for species occurring in at least 2 sites
+df_multi_site <- jackknife_all_sites %>%
+  group_by(taxonID) %>%
+  filter(n_distinct(siteID) >= 2) %>%
+  ungroup()
+
+# Fit Random Intercept Model
+fit_repeatability <- lmer(delta_ln_S ~ 1 + (1 | taxonID) + (1 | siteID), data = df_multi_site)
+
+# 1. Inspect which random effect hit zero variance
+print(VarCorr(fit_repeatability))
+
+# 2. Run icc() with tolerance = 0 so it doesn't return NA on a singular fit
+icc_res <- performance::icc(fit_repeatability, by_group = TRUE, tolerance = 0)
+print(icc_res)
+
+# 3. Direct manual check of species repeatability (ICC_taxon) from VarCorr
+vc <- as.data.frame(VarCorr(fit_repeatability))
+var_taxon <- vc$vcov[vc$grp == "taxonID"]
+var_site  <- vc$vcov[vc$grp == "siteID"]
+var_resid <- vc$vcov[vc$grp == "Residual"]
+
+icc_taxon <- var_taxon / (var_taxon + var_site + var_resid)
+cat("Species repeatability (ICC_taxon):", round(icc_taxon, 4), "\n")
+
+# 1. Prepare species-level summary and filter for multi-site species
+species_summary <- df_multi_site %>%
+  group_by(taxonID) %>%
+  summarise(
+    n_sites      = n_distinct(siteID),
+    mean_delta   = mean(delta_ln_S, na.rm = TRUE),
+    sd_delta     = sd(delta_ln_S, na.rm = TRUE),
+    se_delta     = sd_delta / sqrt(n_sites),
+    # Consistency metric: % of sites where species keeps the same sign
+    pct_positive = mean(delta_ln_S > 0),
+    pct_negative = mean(delta_ln_S < 0),
+    .groups      = "drop"
+  ) %>%
+  # Filter for species present in at least 3 sites for cleaner plotting
+  filter(n_sites >= 3) %>%
+  arrange(mean_delta)
+
+# 2. Join summary back to multi-site raw data
+plot_data <- df_multi_site %>%
+  inner_join(species_summary, by = "taxonID") %>%
+  mutate(
+    # Reorder factor levels based on overall mean contribution score
+    taxonID = factor(taxonID, levels = species_summary$taxonID)
+  )
+
+# 3. Render Publication-Ready Consistency Forest Plot
+fig00 <- ggplot(plot_data, aes(x = delta_ln_S, y = taxonID)) +
+  # Zero reference line (Neutral role)
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50", linewidth = 0.8) +
+  
+  # Individual site-level observation points
+  geom_jitter(
+    aes(color = delta_ln_S > 0), 
+    height = 0.15, 
+    width = 0, 
+    alpha = 0.4, 
+    size = 2
+  ) +
+  
+  # Species Mean point with error bars (SE across sites)
+  geom_pointrange(
+    data = species_summary %>% mutate(taxonID = factor(taxonID, levels = species_summary$taxonID)),
+    aes(x = mean_delta, y = taxonID, xmin = mean_delta - se_delta, xmax = mean_delta + se_delta),
+    color = "black",
+    size = 0.6,
+    fatten = 3
+  ) +
+  
+  # Colors: Orange = Amplifier, Purple = Buffer
+  scale_color_manual(
+    values = c("TRUE" = "#E66101", "FALSE" = "#5E3C99"),
+    labels = c("TRUE" = "Amplifying Site", "FALSE" = "Buffering Site"),
+    name = "Species Contribution"
+  ) +
+  
+  labs(
+    x = expression("Species Synergy Contribution (" * Delta * "ln " * S[i] * ")"),
+    y = "Species ID (Present in ≥ 3 Sites)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 9)
+  )
+
+fig00
+
+# Save high-res PNG for manuscript submission
+ggsave(
+  filename = "~/Desktop/NEON_phenology/fig00_notincluded.png",
+  plot = fig00,
+  width = 7.5,
+  height = 7.5,
+  units = "in",
+  dpi = 300,
+  bg = "white"
+)
+```
