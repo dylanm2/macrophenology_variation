@@ -1,0 +1,31 @@
+{
+    "creators": [
+        {
+          "name": "MacArthur-Waltz, Dylan",
+          "orcid": "0000-0001-7704-2856",
+          "affiliation": "Department of Wildlife, Fisheries, and Conservation Biology, University of Maine, Orono, ME 04469, USA"
+        }
+        {
+          "name": "Record, Sydne",
+          "orcid": "0000-0001-7293-2155",
+          "affiliation": "Department of Wildlife, Fisheries, and Conservation Biology, University of Maine, Orono, ME 04469, USA"
+        }
+    ],
+  "description": "Plant flowering phenology at the community level is likely important to determining the availability of floral resources for generalist pollinators and the timing of seasonal allergies, but many studies examining plant phenology have focused at the plant species level, especially the effects of climate on mean flowering dates. 
+We examined how closely community-level responses track species mean responses using a dataset of 3-5 years of community flowering phenology data at 42 sites across the continental US, Alaska, Hawaii, and Puerto Rico. 
+Shifts in flowering duration, and in the proportion of individuals of each species flowering, contributed significantly to year to year variability in community flowering dates. 
+Climate was the best predictor of community flowering phenology variability, with warmer sites and those experiencing more seasonal and variable rainfall having more variable community phenology from year to year. 
+Sites with even contributions to flowering duration across species, and with greater evolutionary diversity among their flowering plant communities, had more consistent community-level flowering phenology across years. 
+Changes in community flowering phenology from year to year are a complex outcome of changes in species mean flowering phenology and many other factors, such as flowering duration and floral intensity.",
+  "keywords": ["Flowering phenology", "macrophenology", "community", "species mean phenology", "NEON", "monitoring network"],
+  "title": "<macrophenology_variation>",
+  "version": "<1.0>"
+  "license": "<MIT>",
+  "grants": [
+    {
+      "id": "NSF DEB-2105907"
+    }
+  ]
+}
+
+  
